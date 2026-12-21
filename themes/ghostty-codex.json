@@ -1,0 +1,30 @@
+{
+  "name": "ghostty-codex",
+  "base": "dark",
+  "paintScreen": false,
+  "colors": {
+    "bg": "#161922",
+    "fg": "#edf2f7",
+    "accent": "#6cb6ff",
+    "userFg": "#f3f6fb",
+    "agentFg": "#7ce38b",
+    "warningFg": "#ffd166",
+    "errorFg": "#ff757f",
+    "mutedFg": "#8f9db8",
+    "dimFg": "#6b7891",
+    "border": "#4c566e",
+    "lineNumFg": "#6b7891",
+    "hoverBg": "#202636",
+    "searchBg": "#2a3959",
+    "addFg": "#7ce38b",
+    "removeFg": "#ff757f"
+  },
+  "code": {
+    "comment": "#8f9db8",
+    "keyword": "#d2a8ff",
+    "string": "#7ce38b",
+    "number": "#ffd166",
+    "function": "#6cb6ff",
+    "type": "#56e0e0"
+  }
+}

@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+agy-codex: Lightweight PTY wrapper for Antigravity CLI (agy).
+
+Styles ONLY committed user-message lines rendered in the unique `userFg`
+marker color from `ghostty-codex.json` (#f3f6fb by default):
+  - Extends a soft light-gray background (#262b36 by default) to the end of
+    each user-message line (`AGY_USER_BG_EOL=1`, default).
+  - Adds 1 light-gray blank bar line above and below each user-message block
+    (`AGY_USER_BG_PAD=1`, default), closing immediately within the same write
+    chunk so subsequent TUI cursor-up redraws are never shifted.
+  - Never touches the bottom input box, dividers, agent replies, or alt-screen
+    overlays.
+
+Environment variables:
+  AGY_REAL_BIN         Path to the real `agy` binary (auto-detected by default)
+  AGY_USER_MARKER_FG   Hex (#f3f6fb) or R,G,B matching theme `userFg`
+  AGY_USER_BG          Hex (#262b36) or R,G,B for user message background
+  AGY_USER_BG_EOL      "1" (default) full-width to EOL; "0" text-only background
+  AGY_USER_BG_PAD      "1" (default) add top & bottom colored blank bar; "0" off
+"""
+
+import errno
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import sys
+import termios
+import tty
+
+NON_TUI_SUBCOMMANDS = {
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "server",
+    "update",
+    "usage",
+}
+
+NON_TUI_FLAGS = {
+    "-h",
+    "--help",
+    "--version",
+    "-p",
+    "--print",
+    "--prompt",
+    "--hub",
+}
+
+CSI_RE = re.compile(rb"\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])")
+ALT_ENTER_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)h")
+ALT_LEAVE_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)l")
+LEADING_NON_SGR_RE = re.compile(rb"^(?:\r|\x1b\[[0-9:;<=>?]*[ -/]*[@-ln-~])+")
+
+
+def parse_rgb(value: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    if not value:
+        return default
+    raw = value.strip()
+    if raw.startswith("#") and len(raw) == 7:
+        try:
+            return (int(raw[1:3], 16), int(raw[3:5], 16), int(raw[5:7], 16))
+        except ValueError:
+            return default
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) == 3:
+        try:
+            rgb = tuple(int(p) for p in parts)
+            if all(0 <= c <= 255 for c in rgb):
+                return rgb  # type: ignore[return-value]
+        except ValueError:
+            return default
+    return default
+
+
+def find_real_agy() -> str:
+    env_bin = os.environ.get("AGY_REAL_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+
+    self_real = os.path.realpath(__file__)
+    default_bin = os.path.expanduser("~/.local/bin/agy")
+    if os.access(default_bin, os.X_OK) and os.path.realpath(default_bin) != self_real:
+        return default_bin
+
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, "agy")
+        if os.access(candidate, os.X_OK) and os.path.realpath(candidate) != self_real:
+            return candidate
+
+    found = shutil.which("agy")
+    if found and os.path.realpath(found) != self_real:
+        return found
+
+    sys.stderr.write("agy-codex: could not locate real `agy` binary. Set AGY_REAL_BIN.\n")
+    sys.exit(127)
+
+
+def should_passthrough(argv: list[str]) -> bool:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return True
+    args = argv[1:]
+    for arg in args:
+        if arg in NON_TUI_FLAGS or arg.startswith("--print=") or arg.startswith("--prompt="):
+            return True
+    if args and not args[0].startswith("-") and args[0] in NON_TUI_SUBCOMMANDS:
+        return True
+    return False
+
+
+def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[bool, bool, bool, bool]:
+    """Return (sets_marker_fg, sets_other_fg, resets_all, resets_bg)."""
+    raw = params_bytes.decode("ascii", errors="ignore")
+    tokens = ["0"] if raw == "" else raw.split(";")
+    r_m, g_m, b_m = marker_rgb
+
+    sets_marker_fg = False
+    sets_other_fg = False
+    resets_all = False
+    resets_bg = False
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("", "0"):
+            resets_all = True
+            sets_marker_fg = False
+            sets_other_fg = False
+            resets_bg = True
+            i += 1
+            continue
+
+        if ":" in tok:
+            sub = tok.split(":")
+            if sub[0] == "38":
+                rgb = None
+                if len(sub) >= 6 and sub[1] == "2":
+                    try:
+                        rgb = (int(sub[3]), int(sub[4]), int(sub[5]))
+                    except ValueError:
+                        rgb = None
+                elif len(sub) == 5 and sub[1] == "2":
+                    try:
+                        rgb = (int(sub[2]), int(sub[3]), int(sub[4]))
+                    except ValueError:
+                        rgb = None
+                if rgb == (r_m, g_m, b_m):
+                    sets_marker_fg = True
+                    sets_other_fg = False
+                else:
+                    sets_other_fg = True
+                    sets_marker_fg = False
+            i += 1
+            continue
+
+        if tok == "38" and i + 1 < len(tokens):
+            mode = tokens[i + 1]
+            if mode == "2" and i + 4 < len(tokens):
+                try:
+                    rgb = (int(tokens[i + 2]), int(tokens[i + 3]), int(tokens[i + 4]))
+                except ValueError:
+                    rgb = None
+                if rgb == (r_m, g_m, b_m):
+                    sets_marker_fg = True
+                    sets_other_fg = False
+                else:
+                    sets_other_fg = True
+                    sets_marker_fg = False
+                i += 5
+                continue
+            if mode == "5" and i + 2 < len(tokens):
+                sets_other_fg = True
+                sets_marker_fg = False
+                i += 3
+                continue
+
+        if tok == "48" and i + 1 < len(tokens):
+            mode = tokens[i + 1]
+            if mode == "2" and i + 4 < len(tokens):
+                i += 5
+                continue
+            if mode == "5" and i + 2 < len(tokens):
+                i += 3
+                continue
+
+        try:
+            num = int(tok)
+        except ValueError:
+            i += 1
+            continue
+
+        if (30 <= num <= 37) or (90 <= num <= 97) or num == 39:
+            sets_other_fg = True
+            sets_marker_fg = False
+        elif num == 49:
+            resets_bg = True
+
+        i += 1
+
+    return sets_marker_fg, sets_other_fg, resets_all, resets_bg
+
+
+class AnsiUserBlockFilter:
+    """User-message-only filter with top/bottom colored bar lines, never touching composer."""
+
+    def __init__(
+        self,
+        marker_rgb: tuple[int, int, int],
+        bg_rgb: tuple[int, int, int],
+        fill_eol: bool = True,
+        pad_lines: bool = True,
+    ) -> None:
+        self.marker_rgb = marker_rgb
+        self.bg_on = f"\x1b[48;2;{bg_rgb[0]};{bg_rgb[1]};{bg_rgb[2]}m".encode("ascii")
+        self.fill_eol = fill_eol
+        self.pad_lines = pad_lines
+        self.in_alt_screen = False
+        self.partial = b""
+
+        r_m, g_m, b_m = marker_rgb
+        self._marker_hints = (
+            f"38;2;{r_m};{g_m};{b_m}".encode("ascii"),
+            f"38:2::{r_m}:{g_m}:{b_m}".encode("ascii"),
+            f"38:2:{r_m}:{g_m}:{b_m}".encode("ascii"),
+        )
+
+    def _has_marker_hint(self, data: bytes) -> bool:
+        return any(h in data for h in self._marker_hints)
+
+    def _bar_line(self, eol: bytes) -> bytes:
+        return self.bg_on + b"\x1b[K\x1b[0m" + eol
+
+    def _is_user_message_line(self, body: bytes) -> bool:
+        if not self._has_marker_hint(body):
+            return False
+
+        cur_marker = False
+        has_marker_text = False
+        has_other_text = False
+        pos = 0
+
+        for m in CSI_RE.finditer(body):
+            start, end = m.span()
+            if start > pos:
+                text = body[pos:start]
+                if text.strip():
+                    if cur_marker:
+                        has_marker_text = True
+                    else:
+                        has_other_text = True
+            params, inter, final = m.group(1), m.group(2), m.group(3)
+            if final == b"m" and not inter and b"?" not in params and b">" not in params:
+                sets_m, sets_o, resets_all, _ = analyze_sgr(params, self.marker_rgb)
+                if sets_m:
+                    cur_marker = True
+                elif resets_all or sets_o:
+                    cur_marker = False
+            pos = end
+
+        if pos < len(body):
+            text = body[pos:]
+            if text.strip():
+                if cur_marker:
+                    has_marker_text = True
+                else:
+                    has_other_text = True
+
+        return has_marker_text and not has_other_text
+
+    def _paint_user_line(self, content: bytes, eol: bytes) -> bytes:
+        out = bytearray()
+        if self.fill_eol:
+            out.extend(self.bg_on)
+
+        pos = 0
+        for m in CSI_RE.finditer(content):
+            start, end = m.span()
+            if start > pos:
+                out.extend(content[pos:start])
+
+            params, inter, final = m.group(1), m.group(2), m.group(3)
+            if final == b"m" and not inter and b"?" not in params and b">" not in params:
+                sets_m, _, resets_all, resets_bg = analyze_sgr(params, self.marker_rgb)
+                out.extend(m.group(0))
+                if self.fill_eol:
+                    if resets_all or resets_bg or sets_m:
+                        out.extend(self.bg_on)
+                elif sets_m:
+                    out.extend(self.bg_on)
+            elif final == b"K" and self.fill_eol:
+                out.extend(self.bg_on)
+                out.extend(m.group(0))
+            else:
+                out.extend(m.group(0))
+            pos = end
+
+        if pos < len(content):
+            out.extend(content[pos:])
+
+        if self.fill_eol:
+            out.extend(self.bg_on)
+            out.extend(b"\x1b[K\x1b[0m")
+        else:
+            out.extend(b"\x1b[0m")
+
+        out.extend(eol)
+        return bytes(out)
+
+    def _update_alt_screen(self, chunk: bytes) -> None:
+        last_enter = -1
+        last_leave = -1
+        for m in ALT_ENTER_RE.finditer(chunk):
+            last_enter = m.start()
+        for m in ALT_LEAVE_RE.finditer(chunk):
+            last_leave = m.start()
+        if last_enter > last_leave:
+            self.in_alt_screen = True
+        elif last_leave > last_enter:
+            self.in_alt_screen = False
+
+    def needs_timeout(self) -> bool:
+        return bool(self.partial)
+
+    def flush(self) -> bytes:
+        if not self.partial:
+            return b""
+        out = self.partial
+        self.partial = b""
+        return out
+
+    def feed(self, data: bytes) -> bytes:
+        buf = self.partial + data
+        self.partial = b""
+        if not buf:
+            return b""
+
+        lines: list[bytes] = []
+        start = 0
+        while True:
+            nl = buf.find(b"\n", start)
+            if nl == -1:
+                break
+            lines.append(buf[start : nl + 1])
+            start = nl + 1
+
+        tail = buf[start:]
+        out = bytearray()
+        in_chunk_user_block = False
+        last_eol = b"\r\n"
+
+        for line in lines:
+            self._update_alt_screen(line)
+            if self.in_alt_screen:
+                if in_chunk_user_block:
+                    if self.pad_lines and self.fill_eol:
+                        out.extend(self._bar_line(last_eol))
+                    in_chunk_user_block = False
+                out.extend(line)
+                continue
+
+            if line.endswith(b"\r\n"):
+                body, eol = line[:-2], b"\r\n"
+            else:
+                body, eol = line[:-1], b"\n"
+
+            m_lead = LEADING_NON_SGR_RE.match(body)
+            if m_lead:
+                lead = m_lead.group(0)
+                content = body[m_lead.end() :]
+            else:
+                lead = b""
+                content = body
+
+            if self._is_user_message_line(content):
+                out.extend(lead)
+                if not in_chunk_user_block:
+                    if self.pad_lines and self.fill_eol:
+                        out.extend(self._bar_line(eol))
+                    in_chunk_user_block = True
+                last_eol = eol
+                out.extend(self._paint_user_line(content, eol))
+            else:
+                if in_chunk_user_block:
+                    if self.pad_lines and self.fill_eol:
+                        out.extend(self._bar_line(last_eol))
+                    in_chunk_user_block = False
+                out.extend(line)
+
+        # Always close the user block within the same chunk so a delayed bottom bar
+        # can never land before a subsequent frame's cursor-up redraw.
+        if in_chunk_user_block:
+            if self.pad_lines and self.fill_eol:
+                out.extend(self._bar_line(last_eol))
+            in_chunk_user_block = False
+
+        if tail:
+            self._update_alt_screen(tail)
+            if self.in_alt_screen:
+                out.extend(tail)
+            else:
+                last_esc = tail.rfind(b"\x1b")
+                incomplete_esc = (
+                    last_esc != -1
+                    and len(tail) - last_esc < 64
+                    and (
+                        tail[last_esc:] == b"\x1b"
+                        or (tail[last_esc:].startswith(b"\x1b[") and not CSI_RE.match(tail[last_esc:]))
+                    )
+                )
+                if incomplete_esc or self._has_marker_hint(tail):
+                    self.partial = tail
+                else:
+                    out.extend(tail)
+
+        return bytes(out)
+
+
+def sync_winsize(src_fd: int, dst_fd: int) -> None:
+    try:
+        winsize = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, winsize)
+    except OSError:
+        pass
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+            view = view[written:]
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            raise
+
+
+def run_pty(real_agy: str, argv: list[str]) -> int:
+    marker_rgb = parse_rgb(os.environ.get("AGY_USER_MARKER_FG", ""), (243, 246, 251))
+    bg_rgb = parse_rgb(os.environ.get("AGY_USER_BG", ""), (38, 43, 54))
+    fill_eol = os.environ.get("AGY_USER_BG_EOL", "1") != "0"
+    pad_lines = os.environ.get("AGY_USER_BG_PAD", "1") != "0"
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    saved_tty = termios.tcgetattr(stdin_fd)
+
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        os.execv(real_agy, [real_agy, *argv[1:]])
+
+    sync_winsize(stdin_fd, master_fd)
+
+    def handle_sigwinch(_signum: int, _frame: object) -> None:
+        sync_winsize(stdin_fd, master_fd)
+
+    old_winch = signal.signal(signal.SIGWINCH, handle_sigwinch)
+    ansi_filter = AnsiUserBlockFilter(
+        marker_rgb=marker_rgb,
+        bg_rgb=bg_rgb,
+        fill_eol=fill_eol,
+        pad_lines=pad_lines,
+    )
+
+    try:
+        tty.setraw(stdin_fd)
+        while True:
+            timeout = 0.025 if ansi_filter.needs_timeout() else None
+            try:
+                rlist, _, _ = select.select([master_fd, stdin_fd], [], [], timeout)
+            except InterruptedError:
+                continue
+
+            if not rlist:
+                flushed = ansi_filter.flush()
+                if flushed:
+                    write_all(stdout_fd, flushed)
+                continue
+
+            if master_fd in rlist:
+                try:
+                    data = os.read(master_fd, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                filtered = ansi_filter.feed(data)
+                if filtered:
+                    write_all(stdout_fd, filtered)
+
+            if stdin_fd in rlist:
+                try:
+                    user_in = os.read(stdin_fd, 4096)
+                except OSError:
+                    break
+                if not user_in:
+                    break
+                write_all(master_fd, user_in)
+    finally:
+        signal.signal(signal.SIGWINCH, old_winch)
+        termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, saved_tty)
+        flushed = ansi_filter.flush()
+        if flushed:
+            try:
+                write_all(stdout_fd, flushed)
+            except OSError:
+                pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 0
+
+
+def main() -> None:
+    real_agy = find_real_agy()
+    if should_passthrough(sys.argv):
+        os.execv(real_agy, [real_agy, *sys.argv[1:]])
+    sys.exit(run_pty(real_agy, sys.argv))
+
+
+if __name__ == "__main__":
+    main()
