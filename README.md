@@ -39,11 +39,11 @@ agy-codex-theme/
 
 ### 方式一：直接把这段话发给 `agy`
 
-把下面这段提示词复制发给你的 `agy`（将 `<你的GitHub仓库URL>` 替换为实际仓库地址）：
+把下面这段提示词直接复制发给你的 `agy`：
 
 ```text
 请帮我安装 agy-codex-theme：
-1. 将仓库 <你的GitHub仓库URL> 克隆到 ~/agy-codex-theme（如果目录已存在则 git pull 更新）。
+1. 将仓库 https://github.com/Liac-li/agy-codex-theme.git 克隆到 ~/agy-codex-theme（如果目录已存在则 git pull 更新）。
 2. 进入 ~/agy-codex-theme，运行 ./install.sh --set-theme 完成软链安装并设置 colorScheme 为 ghostty-codex。
 3. 运行 ./install.sh --check 和 agyc --version 验证安装结果。
 4. 不要直接覆盖我的原版 agy 命令，安装完成后告诉我如何启动 agyc 以及如何微调颜色和卸载。
@@ -56,7 +56,7 @@ agy-codex-theme/
 1. **前置检查**：确认本机存在 `agy`（`>= 1.6.0`，支持 `~/.gemini/antigravity-cli/themes/` 自定义主题）和 `python3`（`>= 3.10`）。
 2. **获取仓库**：
    ```bash
-   git clone <REPO_URL> ~/agy-codex-theme
+   git clone https://github.com/Liac-li/agy-codex-theme.git ~/agy-codex-theme
    ```
    *(若用户已经在本地仓库目录中，直接使用当前目录即可，无需重复克隆。)*
 3. **执行安装**：
@@ -84,7 +84,7 @@ agy-codex-theme/
 ### 安装
 
 ```bash
-git clone <REPO_URL> ~/agy-codex-theme
+git clone https://github.com/Liac-li/agy-codex-theme.git ~/agy-codex-theme
 cd ~/agy-codex-theme
 ./install.sh --set-theme
 ```
