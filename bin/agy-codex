@@ -74,7 +74,51 @@ CSI_RE = re.compile(rb"\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])")
 ALT_ENTER_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)h")
 ALT_LEAVE_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)l")
 LEADING_NON_SGR_RE = re.compile(rb"^(?:\r|\x1b\[[0-9:;<=>?]*[ -/]*[@-ln-~])+")
-CURSOR_POS_RE = re.compile(rb"\x1b\[[0-9;]*[HfGCd]")
+LEAD_TOKEN_RE = re.compile(rb"\r|\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])")
+OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def lead_column_state(lead: bytes) -> bool | None:
+    """Inspect leading non-SGR sequences:
+    - True: explicitly positions cursor at column 1 (fresh full line)
+    - False: positions cursor at column > 1 (mid-line partial diff update)
+    - None: no explicit horizontal/cursor positioning
+    """
+    at_col_one: bool | None = None
+    for m in LEAD_TOKEN_RE.finditer(lead):
+        tok = m.group(0)
+        if tok == b"\r":
+            at_col_one = True
+            continue
+        params, inter, final = m.group(1), m.group(2), m.group(3)
+        if inter or b"?" in params or b">" in params:
+            continue
+        if final == b"C":
+            at_col_one = False
+        elif final == b"d":
+            at_col_one = False
+        elif final == b"G":
+            raw = params.decode("ascii", errors="ignore")
+            try:
+                col = int(raw) if raw else 1
+            except ValueError:
+                col = 1
+            at_col_one = col <= 1
+        elif final in (b"H", b"f"):
+            parts = params.decode("ascii", errors="ignore").split(";")
+            col_raw = parts[1] if len(parts) >= 2 else ""
+            try:
+                col = int(col_raw) if col_raw else 1
+            except ValueError:
+                col = 1
+            at_col_one = col <= 1
+    return at_col_one
+
+
+def has_visible_text(data: bytes) -> bool:
+    plain = OSC_RE.sub(b"", data)
+    plain = CSI_RE.sub(b"", plain).replace(b"\r", b"").replace(b"\n", b"")
+    return bool(plain)
 
 
 def trailing_incomplete_utf8_len(data: bytes) -> int:
@@ -408,8 +452,8 @@ class AnsiUserBlockFilter:
         return stripped.startswith((b"> ", b">\t", b">\xc2\xa0")) or stripped == b">"
 
     @staticmethod
-    def _is_blank_line(body: bytes) -> bool:
-        if CURSOR_POS_RE.search(body):
+    def _is_blank_line(lead: bytes, body: bytes) -> bool:
+        if lead_column_state(lead) is False:
             return False
         plain = CSI_RE.sub(b"", body).replace(b"\r", b"")
         return plain.strip() == b""
@@ -434,6 +478,15 @@ class AnsiUserBlockFilter:
                         out.extend(self.bg_on)
                 elif sets_m or sets_bg:
                     out.extend(self.bg_on)
+            elif final == b"C" and not inter and b"?" not in params:
+                raw = params.decode("ascii", errors="ignore")
+                try:
+                    n_spaces = int(raw) if raw else 1
+                except ValueError:
+                    n_spaces = 1
+                if self.fill_eol:
+                    out.extend(self.bg_on)
+                out.extend(b" " * max(1, min(n_spaces, 256)))
             elif final == b"K" and self.fill_eol:
                 out.extend(self.bg_on)
                 out.extend(m.group(0))
@@ -567,6 +620,18 @@ class AnsiUserBlockFilter:
             else:
                 body, eol = line[:-1], b"\n"
 
+            m_lead = LEADING_NON_SGR_RE.match(body)
+            if m_lead:
+                lead = m_lead.group(0)
+                content = body[m_lead.end() :]
+            else:
+                lead = b""
+                content = body
+
+            col_state = lead_column_state(lead)
+            if mid_line and col_state is True:
+                mid_line = False
+
             if mid_line:
                 lead = b""
                 content = body
@@ -574,18 +639,10 @@ class AnsiUserBlockFilter:
                 user_text = None
                 is_user_line = False
             else:
-                m_lead = LEADING_NON_SGR_RE.match(body)
-                if m_lead:
-                    lead = m_lead.group(0)
-                    content = body[m_lead.end() :]
-                else:
-                    lead = b""
-                    content = body
-
-                has_cursor_pos = bool(CURSOR_POS_RE.search(body))
-                is_blank = (not has_cursor_pos) and self._is_blank_line(body)
+                has_midline_pos = col_state is False
+                is_blank = (not has_midline_pos) and self._is_blank_line(lead, body)
                 user_text = None
-                if not has_cursor_pos and not is_blank:
+                if not has_midline_pos and not is_blank:
                     user_text = self._extract_user_message_text(content)
 
                 is_user_line = user_text is not None and (
@@ -644,7 +701,8 @@ class AnsiUserBlockFilter:
                             out.extend(self._paint_screen_segment(emit_tail))
                         else:
                             out.extend(emit_tail)
-                        self.in_mid_line = True
+                        if has_visible_text(emit_tail):
+                            self.in_mid_line = True
 
         return bytes(out)
 

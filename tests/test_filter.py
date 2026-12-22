@@ -79,13 +79,38 @@ class TestAgyCodexTheme(unittest.TestCase):
         dynamic_line = b"\x1b[38;2;243;246;251m[tokenizer.json]  hello\x1b[0m\r\n"
         self.assertEqual(f.feed(dynamic_line), dynamic_line)
 
-        # Partial differential redraw using cursor column positioning (CHA / CUF / CUP)
+        # Partial differential redraw using cursor column positioning (CHA / CUF / CUP col > 1)
         cha_line = b"\x1b[3G\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
         cuf_line = b"\x1b[2C\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
-        cup_line = b"\x1b[5;1H\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
+        cup_col_gt1 = b"\x1b[5;10H\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
         self.assertEqual(f.feed(cha_line), cha_line)
         self.assertEqual(f.feed(cuf_line), cuf_line)
-        self.assertEqual(f.feed(cup_line), cup_line)
+        self.assertEqual(f.feed(cup_col_gt1), cup_col_gt1)
+
+    def test_user_message_after_no_newline_footer_and_col1_positioning_or_inline_cuf(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
+        )
+        # 1. Idle footer without trailing \n sets in_mid_line=True;
+        #    next chunk starts directly with cursor-up + \r + user message.
+        f.feed(b"\x1b[38;2;107;120;145m? for shortcuts   auto \xc2\xb7 Gemini Neon\x1b[0m")
+        out1 = f.feed(b"\x1b[4A\x1b[2K\r\x1b[1;38;2;243;246;251m> OK\xef\xbc\x8c\x1b[2C\xe5\xa6\x82\xe4\xbd\x95\xe5\x81\x9a\xe6\x8e\xa2\xe9\x92\x88\xef\xbc\x9f\x1b[0m\r\n")
+        out1 += f.flush()
+        self.assertIn(self.bg, out1)
+        self.assertIn(b"OK\xef\xbc\x8c" + self.bg + b"  \xe5\xa6\x82\xe4\xbd\x95", out1)
+        self.assertNotIn(b"\x1b[2C", out1)
+
+        # 2. Explicit column-1 CUP/CHA (\x1b[12;1H, \x1b[1G) is a full line, not mid-line diff.
+        out2 = f.feed(b"\x1b[12;1H\x1b[2K\x1b[1;38;2;243;246;251m> col1 cup\x1b[0m\r\n") + f.flush()
+        self.assertIn(self.bg, out2)
+        out3 = f.feed(b"\x1b[1G\x1b[1;38;2;243;246;251m> col1 cha\x1b[0m\r\n") + f.flush()
+        self.assertIn(self.bg, out3)
+
+        # 3. Chunk split between \x1b[2K\r and incomplete userFg SGR must still style the line.
+        p1 = f.feed(b"\x1b[2K\r\x1b[1;38;2;243;")
+        p2 = f.feed(b"246;251m> split sgr\x1b[0m\r\n") + f.flush()
+        self.assertIn(self.bg, p1 + p2)
+        self.assertIn(b"> split sgr", p1 + p2)
 
     def test_subsequent_cursor_up_redraw_and_composer_untouched(self):
         f = self.mod.AnsiUserBlockFilter(

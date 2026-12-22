@@ -77,6 +77,22 @@
 
 ---
 
+## BUG-007：最新一条用户消息偶发未触发浅灰背景条
+
+- **环境**：`bin/agy-codex` 增加 `in_mid_line` 与 `CURSOR_POS_RE` 保护后
+- **现象**：
+  - 偶发某条最新发送的用户消息（如 `> OK，  如何做探针？`）保持粗体白字 `userFg`，但没有铺上 `#262b36` 浅灰背景与上下留白条。
+- **根因**：
+  1. 底部状态栏（`« ? for shortcuts ...`）不以 `\n` 结尾，作为 `tail` 输出后会置 `in_mid_line = True`；若下一帧恰好以 `\x1b[4A\x1b[2K\r> ...` 作为 chunk 首行，旧逻辑直接按 `mid_line = True` 跳过；
+  2. 旧 `CURSOR_POS_RE` 对整行任意位置的 `H/f/G/C/d` 一刀切拒绝，把合法的第 1 列定位（`\x1b[1G`、`\x1b[row;1H`）以及消息正文内的多空格光标前移（`\x1b[2C`）也误拒了；
+  3. 当 chunk 在 `\x1b[2K\r` 与未完整的 `userFg` SGR 之间切分时，纯控制序列 `emit_tail` 误置了 `in_mid_line = True`。
+- **修复**：
+  - 新增 `lead_column_state()` 精确区分第 1 列定位与第 2+ 列局部差分定位；前导序列回到第 1 列时自动清除 `mid_line`，且 `emit_tail` 仅在含可见文字时才置 `in_mid_line = True`。
+  - 在 `_paint_user_line()` 内将用户消息正文里的 `\x1b[NC` 展开为带浅灰背景的空格，避免灰条中间留黑洞。
+  - 在 `tests/test_filter.py` 补充了无换行 footer 后首行消息、`\x1b[12;1H` / `\x1b[1G`、正文 `\x1b[2C` 及 SGR 切分的回归测试。
+
+---
+
 ## BUG-003：Herdr 侧边栏无法识别 `agyc` 进程导致状态栏不显示 `agy`
 
 - **环境**：Herdr 0.9.5 + `alias agy="agyc"` + `herdr integration install antigravity-cli`
