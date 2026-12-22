@@ -352,7 +352,7 @@ class AnsiUserBlockFilter:
         return any(h in data for h in self._marker_hints)
 
     def _bar_line(self, eol: bytes) -> bytes:
-        return self.bg_on + b"\x1b[K\x1b[0m" + eol
+        return self.bg_on + b"\x1b[K\x1b[0m" + self.screen_bg_on + eol
 
     def _extract_user_message_text(self, body: bytes) -> bytes | None:
         if not self._has_marker_hint(body):
@@ -439,18 +439,17 @@ class AnsiUserBlockFilter:
             out.extend(b"\x1b[K\x1b[0m")
         else:
             out.extend(b"\x1b[0m")
+        if self.screen_bg_on:
+            out.extend(self.screen_bg_on)
 
         out.extend(eol)
         return bytes(out)
 
-    def _paint_screen_segment(self, segment: bytes, prime_bg: bool = False) -> bytes:
+    def _paint_screen_segment(self, segment: bytes) -> bytes:
         if not self.screen_bg_on:
             return segment
 
         out = bytearray()
-        if prime_bg:
-            out.extend(self.screen_bg_on)
-
         pos = 0
         for m in CSI_RE.finditer(segment):
             start, end = m.span()
@@ -475,30 +474,6 @@ class AnsiUserBlockFilter:
 
         return bytes(out)
 
-    def _paint_screen_line(
-        self,
-        lead: bytes,
-        content: bytes,
-        eol: bytes,
-        has_cursor_pos: bool,
-        mid_line: bool = False,
-    ) -> bytes:
-        if not self.screen_bg_on:
-            return lead + content + eol
-
-        out = bytearray()
-        if lead:
-            out.extend(self._paint_screen_segment(lead, prime_bg=False))
-        if content:
-            out.extend(self._paint_screen_segment(content, prime_bg=(not has_cursor_pos and not mid_line)))
-        if not has_cursor_pos:
-            out.extend(self.screen_bg_on)
-            out.extend(b"\x1b[K\x1b[0m")
-        else:
-            out.extend(b"\x1b[0m")
-        out.extend(eol)
-        return bytes(out)
-
     def _update_alt_screen(self, chunk: bytes) -> None:
         last_enter = -1
         last_leave = -1
@@ -521,7 +496,7 @@ class AnsiUserBlockFilter:
         self.partial = b""
         self.in_mid_line = True
         if self.screen_bg_on and not self.in_alt_screen:
-            return self._paint_screen_segment(out, prime_bg=False)
+            return self._paint_screen_segment(out)
         return out
 
     def feed(self, data: bytes) -> bytes:
@@ -547,13 +522,20 @@ class AnsiUserBlockFilter:
         for line in lines:
             mid_line = self.in_mid_line
             self.in_mid_line = False
+            was_alt = self.in_alt_screen
             self._update_alt_screen(line)
             if self.in_alt_screen:
                 if in_chunk_user_block:
                     if self.pad_lines and self.fill_eol:
                         out.extend(self._bar_line(last_eol))
                     in_chunk_user_block = False
+                if not was_alt and self.screen_bg_on:
+                    out.extend(b"\x1b[0m")
                 out.extend(line)
+                continue
+            if was_alt and self.screen_bg_on:
+                out.extend(line)
+                out.extend(self.screen_bg_on)
                 continue
 
             if line.endswith(b"\r\n"):
@@ -564,7 +546,6 @@ class AnsiUserBlockFilter:
             if mid_line:
                 lead = b""
                 content = body
-                has_cursor_pos = False
                 is_user_line = False
             else:
                 m_lead = LEADING_NON_SGR_RE.match(body)
@@ -575,7 +556,7 @@ class AnsiUserBlockFilter:
                     lead = b""
                     content = body
 
-                has_cursor_pos = bool(CURSOR_POS_RE.search(lead))
+                has_cursor_pos = bool(CURSOR_POS_RE.search(body))
                 user_text = None
                 if not has_cursor_pos:
                     user_text = self._extract_user_message_text(content)
@@ -585,7 +566,7 @@ class AnsiUserBlockFilter:
                 )
 
             if is_user_line:
-                out.extend(lead)
+                out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
                 if not in_chunk_user_block:
                     if self.pad_lines and self.fill_eol:
                         out.extend(self._bar_line(eol))
@@ -598,11 +579,7 @@ class AnsiUserBlockFilter:
                         out.extend(self._bar_line(last_eol))
                     in_chunk_user_block = False
                 if self.screen_bg_on:
-                    out.extend(
-                        self._paint_screen_line(
-                            lead, content, eol, has_cursor_pos, mid_line=mid_line
-                        )
-                    )
+                    out.extend(self._paint_screen_segment(line))
                 else:
                     out.extend(line)
 
@@ -614,9 +591,16 @@ class AnsiUserBlockFilter:
             in_chunk_user_block = False
 
         if tail:
+            was_alt = self.in_alt_screen
             self._update_alt_screen(tail)
             if self.in_alt_screen:
+                if not was_alt and self.screen_bg_on:
+                    out.extend(b"\x1b[0m")
                 out.extend(tail)
+                self.in_mid_line = True
+            elif was_alt and self.screen_bg_on:
+                out.extend(tail)
+                out.extend(self.screen_bg_on)
                 self.in_mid_line = True
             elif self._has_marker_hint(tail):
                 self.partial = tail
@@ -630,7 +614,7 @@ class AnsiUserBlockFilter:
                         self.partial = tail[-hold:]
                     if emit_tail:
                         if self.screen_bg_on:
-                            out.extend(self._paint_screen_segment(emit_tail, prime_bg=False))
+                            out.extend(self._paint_screen_segment(emit_tail))
                         else:
                             out.extend(emit_tail)
                         self.in_mid_line = True
@@ -689,6 +673,8 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
 
     try:
         tty.setraw(stdin_fd)
+        if ansi_filter.screen_bg_on:
+            write_all(stdout_fd, ansi_filter.screen_bg_on)
         while True:
             timeout = 0.025 if ansi_filter.needs_timeout() else None
             try:

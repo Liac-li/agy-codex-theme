@@ -126,7 +126,7 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertTrue(self.mod.should_passthrough(["agyc", "--version"]))
         self.assertTrue(self.mod.should_passthrough(["agyc", "-p", "hi"]))
 
-    def test_screen_bg_fills_normal_and_blank_lines_while_preserving_inline_code_bg(self):
+    def test_screen_bg_preserves_inline_code_and_never_invents_erase_eol(self):
         screen_bg = b"\x1b[48;2;22;25;34m"
         f = self.mod.AnsiUserBlockFilter(
             marker_rgb=(243, 246, 251),
@@ -138,34 +138,39 @@ class TestAgyCodexTheme(unittest.TestCase):
         # Normal line with inline code pill (`48;5;236`) and combined SGR reset+bg (`0;48;5;236`)
         line = (
             b"\x1b[0m\x1b[38;2;237;242;247mtext "
-            b"\x1b[0;38;2;108;182;255;48;5;236mcode\x1b[0m end\r\n"
+            b"\x1b[0;38;2;108;182;255;48;5;236mcode\x1b[0m end\x1b[K\r\n"
         )
         out = f.feed(line)
-        self.assertTrue(out.startswith(screen_bg))
         # Combined SGR ending with 48;5;236 must NOT be overwritten by screen_bg before `code`
         self.assertIn(b"\x1b[0;38;2;108;182;255;48;5;236mcode", out)
         # Reset after `code` restores screen_bg
         self.assertIn(b"code\x1b[0m" + screen_bg + b" end", out)
-        self.assertTrue(out.endswith(screen_bg + b"\x1b[K\x1b[0m\r\n"))
+        # Existing \x1b[K emitted by agy is primed with screen_bg
+        self.assertIn(screen_bg + b"\x1b[K", out)
 
-        # Blank line gets painted to EOL with screen_bg
-        self.assertEqual(f.feed(b"\r\n"), screen_bg + b"\x1b[K\x1b[0m\r\n")
+        # Partial shimmer / action-dot updates WITHOUT \x1b[K must NEVER have \x1b[K invented
+        shimmer = b"\x1b[0m\x1b[1A\x1b[10G\x1b[38;2;108;182;255mbandwi\x1b[0m\r\n"
+        shimmer_out = f.feed(shimmer)
+        self.assertNotIn(b"\x1b[K", shimmer_out)
+        self.assertIn(b"bandwi\x1b[0m" + screen_bg, shimmer_out)
 
-        # User message line still gets AGY_USER_BG, not screen_bg
+        action_dot = b"\x1b[0m\x1b[38;2;253;214;99m\xe2\x97\x8f\x1b[0m\r\n"
+        self.assertNotIn(b"\x1b[K", f.feed(action_dot))
+
+        # Bare newline (cursor-down skip) must NOT invent \x1b[K
+        self.assertEqual(f.feed(b"\r\n"), b"\r\n")
+
+        # User message line still gets AGY_USER_BG, then restores screen_bg after \x1b[0m
         user_line = b"\x1b[1;38;2;243;246;251m\x1b[48;2;22;25;34m> hello\x1b[0m\r\n"
         user_out = f.feed(user_line)
         self.assertIn(self.bg + b"> hello", user_out)
-        self.assertTrue(user_out.endswith(self.bg + b"\x1b[K\x1b[0m\r\n"))
+        self.assertTrue(user_out.endswith(self.bg + b"\x1b[K\x1b[0m" + screen_bg + b"\r\n"))
 
-        # Cursor-positioned partial redraw does NOT append \x1b[K (would erase text to the right)
-        partial = b"\x1b[5;10H\x1b[38;2;237;242;247m8s\x1b[0m\r\n"
-        partial_out = f.feed(partial)
-        self.assertNotIn(b"\x1b[K", partial_out)
-        self.assertTrue(partial_out.endswith(b"\x1b[0m\r\n"))
-
-        # Alt-screen remains untouched
-        alt = b"\x1b[?1049h\x1b[0mmodal\r\n\x1b[?1049l"
-        self.assertEqual(f.feed(alt), alt)
+        # Alt-screen resets bg on entry and restores screen_bg on exit
+        alt_enter = b"\x1b[?1049h\x1b[0mmodal\r\n"
+        alt_leave = b"\x1b[?1049l\r\n"
+        self.assertTrue(f.feed(alt_enter).startswith(b"\x1b[0m\x1b[?1049h"))
+        self.assertTrue(f.feed(alt_leave).endswith(screen_bg))
 
     def test_resolve_screen_bg_herdr_auto_and_override(self):
         orig_env = {

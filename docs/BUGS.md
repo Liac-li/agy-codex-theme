@@ -49,6 +49,19 @@
 
 ---
 
+## BUG-005：普通行凭空追加 `\x1b[K` 导致 action 列表与思考流光局部刷新被擦断
+
+- **环境**：开启 `screen_bg` 填充后，`bin/agy-codex` 在非用户行末尾主动追加 `\x1b[K` 的版本
+- **现象**：
+  - `agy` 刷新 action 圆点（`●`）或思考流光动画（如 `Memory bandwi`、`⠟  Ru`）时，更新点右侧的文字与底部输入框横线被整段擦空。
+- **根因**：
+  - `agy` 的流光动画与 action 状态点采用**局部差分覆盖**（常在 `\x1b[0m` 后接光标定位，故意不发 `\x1b[K`）；外部 PTY 代理在普通行末尾凭空追加 `\x1b[K` 会把光标右侧原有内容全部抹掉。
+- **修复**：
+  - 移除普通行末尾额外追加的 `\x1b[K` 与 `\x1b[0m`：仅在 `agy` 自身发出的 `\x1b[0m` / `\x1b[49m` 后补 `screen_bg`，在 `agy` 自身发出的 `\x1b[...K` / `\x1b[...J` 前挂 `screen_bg`（并在 `run_pty` 启动、用户消息块结束及退出 alt-screen 时维持 `screen_bg`）。
+  - 在 `tests/test_filter.py` 补充了流光局部刷新（`bandwi`）、action 圆点（`●`）及空换行绝不凭空注入 `\x1b[K` 的回归测试。
+
+---
+
 ## BUG-003：Herdr 侧边栏无法识别 `agyc` 进程导致状态栏不显示 `agy`
 
 - **环境**：Herdr 0.9.5 + `alias agy="agyc"` + `herdr integration install antigravity-cli`
