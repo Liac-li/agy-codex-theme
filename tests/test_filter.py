@@ -114,6 +114,55 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertEqual(lines[3], self.bar)
         self.assertEqual(lines[4], b"  reply")
 
+    def test_multiline_user_message_with_internal_blank_lines_stays_one_block(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
+        )
+        chunk = (
+            b"\x1b[1;38;2;243;246;251m> cd /repo\x1b[0m\r\n"
+            b"\x1b[0m\r\n"
+            b"\x1b[38;2;243;246;251m  python - <<'PY'\x1b[0m\r\n"
+            b"\x1b[38;2;243;246;251m  import inspect\x1b[0m\r\n"
+            b"  \r\n"
+            b"\x1b[38;2;243;246;251m  print('ok')\x1b[0m\r\n"
+            b"\r\n"
+            b"  agent reply\r\n"
+        )
+        lines = f.feed(chunk).split(b"\r\n")
+        # 0: top bar, 1: > cd /repo, 2: internal blank bar, 3: python, 4: import,
+        # 5: internal blank bar, 6: print, 7: bottom bar, 8: trailing blank (uncolored), 9: agent reply
+        self.assertEqual(lines[0], self.bar)
+        self.assertIn(b"> cd /repo", lines[1])
+        self.assertEqual(lines[2], self.bar)
+        self.assertIn(b"python - <<'PY'", lines[3])
+        self.assertIn(self.bg, lines[3])
+        self.assertIn(b"import inspect", lines[4])
+        self.assertEqual(lines[5], self.bar)
+        self.assertIn(b"print('ok')", lines[6])
+        self.assertIn(self.bg, lines[6])
+        self.assertEqual(lines[7], self.bar)
+        self.assertEqual(lines[8], b"")
+        self.assertEqual(lines[9], b"  agent reply")
+
+    def test_multiline_user_message_split_across_chunks_continues_indented_lines(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
+        )
+        c1 = (
+            b"\x1b[1;38;2;243;246;251m> first line\x1b[0m\r\n"
+            b"\x1b[38;2;243;246;251m  second line\x1b[0m\r\n"
+        )
+        c2 = (
+            b"\x1b[38;2;243;246;251m  third line\x1b[0m\r\n"
+            b"  normal reply\r\n"
+        )
+        out1 = f.feed(c1)
+        out2 = f.feed(c2)
+        self.assertIn(self.bg, out1)
+        self.assertIn(b"third line", out2)
+        self.assertIn(self.bg, out2)
+        self.assertTrue(out2.endswith(b"  normal reply\r\n"))
+
     def test_alt_screen_passthrough(self):
         f = self.mod.AnsiUserBlockFilter(
             marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True

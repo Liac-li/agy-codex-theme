@@ -339,6 +339,7 @@ class AnsiUserBlockFilter:
         self.pad_lines = pad_lines
         self.in_alt_screen = False
         self.in_mid_line = False
+        self.in_user_continuation = False
         self.partial = b""
 
         r_m, g_m, b_m = marker_rgb
@@ -403,6 +404,13 @@ class AnsiUserBlockFilter:
     def _is_user_block_start(plain_text: bytes) -> bool:
         stripped = plain_text.lstrip()
         return stripped.startswith((b"> ", b">\t", b">\xc2\xa0")) or stripped == b">"
+
+    @staticmethod
+    def _is_blank_line(body: bytes) -> bool:
+        if CURSOR_POS_RE.search(body):
+            return False
+        plain = CSI_RE.sub(b"", body).replace(b"\r", b"")
+        return plain.strip() == b""
 
     def _paint_user_line(self, content: bytes, eol: bytes) -> bytes:
         out = bytearray()
@@ -518,6 +526,23 @@ class AnsiUserBlockFilter:
         out = bytearray()
         in_chunk_user_block = False
         last_eol = b"\r\n"
+        pending_blanks: list[tuple[bytes, bytes, bytes]] = []  # (raw_line, lead, eol)
+
+        def emit_non_user(raw_line: bytes) -> None:
+            if self.screen_bg_on:
+                out.extend(self._paint_screen_segment(raw_line))
+            else:
+                out.extend(raw_line)
+
+        def close_user_block() -> None:
+            nonlocal in_chunk_user_block
+            if in_chunk_user_block:
+                if self.pad_lines and self.fill_eol:
+                    out.extend(self._bar_line(last_eol))
+                in_chunk_user_block = False
+            for raw_blank, _, _ in pending_blanks:
+                emit_non_user(raw_blank)
+            pending_blanks.clear()
 
         for line in lines:
             mid_line = self.in_mid_line
@@ -525,10 +550,8 @@ class AnsiUserBlockFilter:
             was_alt = self.in_alt_screen
             self._update_alt_screen(line)
             if self.in_alt_screen:
-                if in_chunk_user_block:
-                    if self.pad_lines and self.fill_eol:
-                        out.extend(self._bar_line(last_eol))
-                    in_chunk_user_block = False
+                close_user_block()
+                self.in_user_continuation = False
                 if not was_alt and self.screen_bg_on:
                     out.extend(b"\x1b[0m")
                 out.extend(line)
@@ -546,6 +569,9 @@ class AnsiUserBlockFilter:
             if mid_line:
                 lead = b""
                 content = body
+                is_blank = False
+                user_text = None
+                is_start = False
                 is_user_line = False
             else:
                 m_lead = LEADING_NON_SGR_RE.match(body)
@@ -557,38 +583,50 @@ class AnsiUserBlockFilter:
                     content = body
 
                 has_cursor_pos = bool(CURSOR_POS_RE.search(body))
+                is_blank = (not has_cursor_pos) and self._is_blank_line(body)
                 user_text = None
-                if not has_cursor_pos:
+                if not has_cursor_pos and not is_blank:
                     user_text = self._extract_user_message_text(content)
 
+                is_start = user_text is not None and self._is_user_block_start(user_text)
                 is_user_line = user_text is not None and (
-                    in_chunk_user_block or self._is_user_block_start(user_text)
+                    in_chunk_user_block
+                    or is_start
+                    or (self.in_user_continuation and user_text.startswith((b"  ", b"\t")))
                 )
 
             if is_user_line:
-                out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
                 if not in_chunk_user_block:
-                    if self.pad_lines and self.fill_eol:
+                    out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
+                    if (is_start or not self.in_user_continuation) and self.pad_lines and self.fill_eol:
                         out.extend(self._bar_line(eol))
                     in_chunk_user_block = True
+                else:
+                    # Blank lines buffered inside the same user message become colored bar rows.
+                    for _, b_lead, b_eol in pending_blanks:
+                        if b_lead:
+                            out.extend(
+                                self._paint_screen_segment(b_lead) if self.screen_bg_on else b_lead
+                            )
+                        out.extend(self._bar_line(b_eol))
+                    pending_blanks.clear()
+                    out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
                 last_eol = eol
                 out.extend(self._paint_user_line(content, eol))
+                self.in_user_continuation = False
+            elif in_chunk_user_block and is_blank:
+                pending_blanks.append((line, lead, eol))
             else:
-                if in_chunk_user_block:
-                    if self.pad_lines and self.fill_eol:
-                        out.extend(self._bar_line(last_eol))
-                    in_chunk_user_block = False
-                if self.screen_bg_on:
-                    out.extend(self._paint_screen_segment(line))
-                else:
-                    out.extend(line)
+                close_user_block()
+                if not is_blank:
+                    self.in_user_continuation = False
+                emit_non_user(line)
 
         # Always close the user block within the same chunk so a delayed bottom bar
         # can never land before a subsequent frame's cursor-up redraw.
         if in_chunk_user_block:
-            if self.pad_lines and self.fill_eol:
-                out.extend(self._bar_line(last_eol))
-            in_chunk_user_block = False
+            self.in_user_continuation = True
+            close_user_block()
 
         if tail:
             was_alt = self.in_alt_screen
