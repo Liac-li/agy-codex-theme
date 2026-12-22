@@ -41,9 +41,9 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertEqual(theme["colors"]["userFg"], "#f3f6fb")
         self.assertEqual(theme["colors"]["border"], "#4c566e")
 
-    def test_single_line_user_message_default_no_extra_pad_lines(self):
+    def test_single_line_user_message_pad_disabled(self):
         f = self.mod.AnsiUserBlockFilter(
-            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54)
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), pad_lines=False
         )
         chunk = b"\x1b[2K\r\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n"
         out = f.feed(chunk)
@@ -54,9 +54,9 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertTrue(lines[0].endswith(b"\x1b[K\x1b[0m"))
         self.assertFalse(f.needs_timeout())
 
-    def test_single_line_user_message_padded_and_closed_in_same_chunk(self):
+    def test_single_line_user_message_padded_by_default_and_closed_in_same_chunk(self):
         f = self.mod.AnsiUserBlockFilter(
-            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54)
         )
         chunk = b"\x1b[2K\r\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n"
         lines = f.feed(chunk).split(b"\r\n")
@@ -194,6 +194,35 @@ class TestAgyCodexTheme(unittest.TestCase):
                     self.mod.os.environ.pop(k, None)
                 else:
                     self.mod.os.environ[k] = v
+
+    def test_split_utf8_and_osc_across_chunks_not_corrupted_by_screen_bg(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251),
+            bg_rgb=(38, 43, 54),
+            fill_eol=True,
+            pad_lines=True,
+            screen_bg_rgb=(22, 25, 34),
+        )
+        # Split 3-byte UTF-8 `。` (\xe3\x80\x82) and `─` (\xe2\x94\x80) across two chunks
+        full_text = "测试）".encode("utf-8") + "。".encode("utf-8")
+        c1 = b"\x1b[0m" + full_text[:-1]  # ends with \xe3\x80
+        c2 = full_text[-1:] + b"\x1b[0m\r\n"  # starts with \x82
+        combined = f.feed(c1) + f.feed(c2)
+        # Must decode cleanly as valid UTF-8 with ZERO replacement chars
+        decoded = combined.decode("utf-8")
+        self.assertIn("测试）。", decoded)
+        self.assertNotIn("\ufffd", decoded)
+
+        # Split divider `─` (\xe2\x94\x80) across chunks
+        div = ("─" * 10).encode("utf-8")
+        out_div = f.feed(b"\x1b[38;2;76;86;110m" + div[:14]) + f.feed(div[14:] + b"\x1b[0m\r\n")
+        self.assertIn("──────────", out_div.decode("utf-8"))
+
+        # Split OSC 8 hyperlink across chunks
+        osc_a = b"\x1b[0m\x1b]8;;file:///tmp/test_filter"
+        osc_b = b".py\x07test_filter.py\x1b]8;;\x07\x1b[0m\r\n"
+        out_osc = f.feed(osc_a) + f.feed(osc_b)
+        self.assertIn(b"\x1b]8;;file:///tmp/test_filter.py\x07test_filter.py\x1b]8;;\x07", out_osc)
 
     def test_ensure_agent_process_identity_reexec_args(self):
         calls = []

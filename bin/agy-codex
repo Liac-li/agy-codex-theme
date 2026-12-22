@@ -6,9 +6,9 @@ Styles ONLY committed user-message lines rendered in the unique `userFg`
 marker color from `ghostty-codex.json` (#f3f6fb by default):
   - Extends a soft light-gray background (#262b36 by default) to the end of
     each user-message line (`AGY_USER_BG_EOL=1`, default).
-  - Optionally adds 1 light-gray blank bar line above and below each user-message
-    block (`AGY_USER_BG_PAD=1`; disabled by default `"0"` to avoid shifting `agy`'s
-    inline TUI cursor-up row count).
+  - Adds 1 light-gray blank bar line above and below each user-message block
+    (`AGY_USER_BG_PAD=1`, default), closing immediately within the same write
+    chunk so subsequent TUI cursor-up redraws are never shifted.
   - Requires user-message blocks to start with `> ` and skips cursor-positioned
     differential redraws, so it never touches the bottom input box, dividers,
     dynamic spinner rows, agent replies, or alt-screen overlays.
@@ -18,7 +18,7 @@ Environment variables:
   AGY_USER_MARKER_FG   Hex (#f3f6fb) or R,G,B matching theme `userFg`
   AGY_USER_BG          Hex (#262b36) or R,G,B for user message background
   AGY_USER_BG_EOL      "1" (default) full-width to EOL; "0" text-only background
-  AGY_USER_BG_PAD      "0" (default) no extra lines; "1" add top & bottom blank bar
+  AGY_USER_BG_PAD      "1" (default) add top & bottom blank bar; "0" off
   AGY_SCREEN_BG        Hex (#161922) or R,G,B for normal-line solid bg (auto-loaded
                        from theme `colors.bg` when running inside Herdr)
   AGY_HERDR_FILL_BG    "1" (default) auto-fill normal lines with theme bg inside
@@ -75,6 +75,48 @@ ALT_ENTER_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)h")
 ALT_LEAVE_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)l")
 LEADING_NON_SGR_RE = re.compile(rb"^(?:\r|\x1b\[[0-9:;<=>?]*[ -/]*[@-ln-~])+")
 CURSOR_POS_RE = re.compile(rb"\x1b\[[0-9;]*[HfGCd]")
+
+
+def trailing_incomplete_utf8_len(data: bytes) -> int:
+    """Return count of trailing bytes (0..3) forming an incomplete UTF-8 code point."""
+    n = len(data)
+    if n == 0:
+        return 0
+    for k in range(1, min(3, n) + 1):
+        b = data[n - k]
+        if b < 0x80:
+            return 0
+        if 0x80 <= b <= 0xBF:
+            continue
+        if 0xC2 <= b <= 0xDF:
+            expected = 2
+        elif 0xE0 <= b <= 0xEF:
+            expected = 3
+        elif 0xF0 <= b <= 0xF4:
+            expected = 4
+        else:
+            return 0
+        return k if k < expected else 0
+    return 0
+
+
+def trailing_incomplete_esc_len(data: bytes) -> int:
+    """Return count of trailing bytes forming an incomplete ESC/CSI/OSC sequence."""
+    last_esc = data.rfind(b"\x1b")
+    if last_esc == -1:
+        return 0
+    rem = data[last_esc:]
+    if rem == b"\x1b":
+        return 1
+    if rem.startswith(b"\x1b["):
+        if len(rem) < 64 and not CSI_RE.match(rem):
+            return len(rem)
+        return 0
+    if rem.startswith(b"\x1b]"):
+        if len(rem) < 512 and b"\x07" not in rem and b"\x1b\\" not in rem:
+            return len(rem)
+        return 0
+    return 0
 
 
 def parse_rgb(value: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -283,7 +325,7 @@ class AnsiUserBlockFilter:
         marker_rgb: tuple[int, int, int],
         bg_rgb: tuple[int, int, int],
         fill_eol: bool = True,
-        pad_lines: bool = False,
+        pad_lines: bool = True,
         screen_bg_rgb: tuple[int, int, int] | None = None,
     ) -> None:
         self.marker_rgb = marker_rgb
@@ -296,6 +338,7 @@ class AnsiUserBlockFilter:
         self.fill_eol = fill_eol
         self.pad_lines = pad_lines
         self.in_alt_screen = False
+        self.in_mid_line = False
         self.partial = b""
 
         r_m, g_m, b_m = marker_rgb
@@ -432,7 +475,14 @@ class AnsiUserBlockFilter:
 
         return bytes(out)
 
-    def _paint_screen_line(self, lead: bytes, content: bytes, eol: bytes, has_cursor_pos: bool) -> bytes:
+    def _paint_screen_line(
+        self,
+        lead: bytes,
+        content: bytes,
+        eol: bytes,
+        has_cursor_pos: bool,
+        mid_line: bool = False,
+    ) -> bytes:
         if not self.screen_bg_on:
             return lead + content + eol
 
@@ -440,7 +490,7 @@ class AnsiUserBlockFilter:
         if lead:
             out.extend(self._paint_screen_segment(lead, prime_bg=False))
         if content:
-            out.extend(self._paint_screen_segment(content, prime_bg=not has_cursor_pos))
+            out.extend(self._paint_screen_segment(content, prime_bg=(not has_cursor_pos and not mid_line)))
         if not has_cursor_pos:
             out.extend(self.screen_bg_on)
             out.extend(b"\x1b[K\x1b[0m")
@@ -469,6 +519,7 @@ class AnsiUserBlockFilter:
             return b""
         out = self.partial
         self.partial = b""
+        self.in_mid_line = True
         if self.screen_bg_on and not self.in_alt_screen:
             return self._paint_screen_segment(out, prime_bg=False)
         return out
@@ -494,6 +545,8 @@ class AnsiUserBlockFilter:
         last_eol = b"\r\n"
 
         for line in lines:
+            mid_line = self.in_mid_line
+            self.in_mid_line = False
             self._update_alt_screen(line)
             if self.in_alt_screen:
                 if in_chunk_user_block:
@@ -508,22 +561,29 @@ class AnsiUserBlockFilter:
             else:
                 body, eol = line[:-1], b"\n"
 
-            m_lead = LEADING_NON_SGR_RE.match(body)
-            if m_lead:
-                lead = m_lead.group(0)
-                content = body[m_lead.end() :]
-            else:
+            if mid_line:
                 lead = b""
                 content = body
+                has_cursor_pos = False
+                is_user_line = False
+            else:
+                m_lead = LEADING_NON_SGR_RE.match(body)
+                if m_lead:
+                    lead = m_lead.group(0)
+                    content = body[m_lead.end() :]
+                else:
+                    lead = b""
+                    content = body
 
-            has_cursor_pos = bool(CURSOR_POS_RE.search(lead))
-            user_text = None
-            if not has_cursor_pos:
-                user_text = self._extract_user_message_text(content)
+                has_cursor_pos = bool(CURSOR_POS_RE.search(lead))
+                user_text = None
+                if not has_cursor_pos:
+                    user_text = self._extract_user_message_text(content)
 
-            is_user_line = user_text is not None and (
-                in_chunk_user_block or self._is_user_block_start(user_text)
-            )
+                is_user_line = user_text is not None and (
+                    in_chunk_user_block or self._is_user_block_start(user_text)
+                )
+
             if is_user_line:
                 out.extend(lead)
                 if not in_chunk_user_block:
@@ -538,7 +598,11 @@ class AnsiUserBlockFilter:
                         out.extend(self._bar_line(last_eol))
                     in_chunk_user_block = False
                 if self.screen_bg_on:
-                    out.extend(self._paint_screen_line(lead, content, eol, has_cursor_pos))
+                    out.extend(
+                        self._paint_screen_line(
+                            lead, content, eol, has_cursor_pos, mid_line=mid_line
+                        )
+                    )
                 else:
                     out.extend(line)
 
@@ -553,22 +617,23 @@ class AnsiUserBlockFilter:
             self._update_alt_screen(tail)
             if self.in_alt_screen:
                 out.extend(tail)
+                self.in_mid_line = True
+            elif self._has_marker_hint(tail):
+                self.partial = tail
             else:
-                last_esc = tail.rfind(b"\x1b")
-                incomplete_esc = (
-                    last_esc != -1
-                    and len(tail) - last_esc < 64
-                    and (
-                        tail[last_esc:] == b"\x1b"
-                        or (tail[last_esc:].startswith(b"\x1b[") and not CSI_RE.match(tail[last_esc:]))
-                    )
-                )
-                if incomplete_esc or self._has_marker_hint(tail):
+                hold = max(trailing_incomplete_esc_len(tail), trailing_incomplete_utf8_len(tail))
+                if hold >= len(tail):
                     self.partial = tail
-                elif self.screen_bg_on:
-                    out.extend(self._paint_screen_segment(tail, prime_bg=False))
                 else:
-                    out.extend(tail)
+                    emit_tail = tail[:-hold] if hold else tail
+                    if hold:
+                        self.partial = tail[-hold:]
+                    if emit_tail:
+                        if self.screen_bg_on:
+                            out.extend(self._paint_screen_segment(emit_tail, prime_bg=False))
+                        else:
+                            out.extend(emit_tail)
+                        self.in_mid_line = True
 
         return bytes(out)
 
@@ -597,7 +662,7 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
     marker_rgb = parse_rgb(os.environ.get("AGY_USER_MARKER_FG", ""), (243, 246, 251))
     bg_rgb = parse_rgb(os.environ.get("AGY_USER_BG", ""), (38, 43, 54))
     fill_eol = os.environ.get("AGY_USER_BG_EOL", "1") != "0"
-    pad_lines = os.environ.get("AGY_USER_BG_PAD", "0") == "1"
+    pad_lines = os.environ.get("AGY_USER_BG_PAD", "1") != "0"
     screen_bg_rgb = resolve_screen_bg()
 
     stdin_fd = sys.stdin.fileno()
