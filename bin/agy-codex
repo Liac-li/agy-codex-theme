@@ -339,7 +339,9 @@ class AnsiUserBlockFilter:
         self.pad_lines = pad_lines
         self.in_alt_screen = False
         self.in_mid_line = False
-        self.in_user_continuation = False
+        self.in_user_block = False
+        self.last_user_eol = b"\r\n"
+        self.pending_blanks: list[tuple[bytes, bytes, bytes]] = []  # (raw_line, lead, eol)
         self.partial = b""
 
         r_m, g_m, b_m = marker_rgb
@@ -495,17 +497,36 @@ class AnsiUserBlockFilter:
             self.in_alt_screen = False
 
     def needs_timeout(self) -> bool:
-        return bool(self.partial)
+        return bool(self.partial) or self.in_user_block
+
+    def _emit_non_user(self, out: bytearray, raw_line: bytes) -> None:
+        if self.screen_bg_on:
+            out.extend(self._paint_screen_segment(raw_line))
+        else:
+            out.extend(raw_line)
+
+    def _close_user_block(self, out: bytearray) -> None:
+        if self.in_user_block:
+            if self.pad_lines and self.fill_eol:
+                out.extend(self._bar_line(self.last_user_eol))
+            self.in_user_block = False
+        for raw_blank, _, _ in self.pending_blanks:
+            self._emit_non_user(out, raw_blank)
+        self.pending_blanks.clear()
 
     def flush(self) -> bytes:
-        if not self.partial:
-            return b""
-        out = self.partial
-        self.partial = b""
-        self.in_mid_line = True
-        if self.screen_bg_on and not self.in_alt_screen:
-            return self._paint_screen_segment(out)
-        return out
+        out = bytearray()
+        if self.in_user_block:
+            self._close_user_block(out)
+        if self.partial:
+            part = self.partial
+            self.partial = b""
+            self.in_mid_line = True
+            if self.screen_bg_on and not self.in_alt_screen:
+                out.extend(self._paint_screen_segment(part))
+            else:
+                out.extend(part)
+        return bytes(out)
 
     def feed(self, data: bytes) -> bytes:
         buf = self.partial + data
@@ -524,25 +545,6 @@ class AnsiUserBlockFilter:
 
         tail = buf[start:]
         out = bytearray()
-        in_chunk_user_block = False
-        last_eol = b"\r\n"
-        pending_blanks: list[tuple[bytes, bytes, bytes]] = []  # (raw_line, lead, eol)
-
-        def emit_non_user(raw_line: bytes) -> None:
-            if self.screen_bg_on:
-                out.extend(self._paint_screen_segment(raw_line))
-            else:
-                out.extend(raw_line)
-
-        def close_user_block() -> None:
-            nonlocal in_chunk_user_block
-            if in_chunk_user_block:
-                if self.pad_lines and self.fill_eol:
-                    out.extend(self._bar_line(last_eol))
-                in_chunk_user_block = False
-            for raw_blank, _, _ in pending_blanks:
-                emit_non_user(raw_blank)
-            pending_blanks.clear()
 
         for line in lines:
             mid_line = self.in_mid_line
@@ -550,8 +552,7 @@ class AnsiUserBlockFilter:
             was_alt = self.in_alt_screen
             self._update_alt_screen(line)
             if self.in_alt_screen:
-                close_user_block()
-                self.in_user_continuation = False
+                self._close_user_block(out)
                 if not was_alt and self.screen_bg_on:
                     out.extend(b"\x1b[0m")
                 out.extend(line)
@@ -571,7 +572,6 @@ class AnsiUserBlockFilter:
                 content = body
                 is_blank = False
                 user_text = None
-                is_start = False
                 is_user_line = False
             else:
                 m_lead = LEADING_NON_SGR_RE.match(body)
@@ -588,50 +588,39 @@ class AnsiUserBlockFilter:
                 if not has_cursor_pos and not is_blank:
                     user_text = self._extract_user_message_text(content)
 
-                is_start = user_text is not None and self._is_user_block_start(user_text)
                 is_user_line = user_text is not None and (
-                    in_chunk_user_block
-                    or is_start
-                    or (self.in_user_continuation and user_text.startswith((b"  ", b"\t")))
+                    self.in_user_block or self._is_user_block_start(user_text)
                 )
 
             if is_user_line:
-                if not in_chunk_user_block:
+                if not self.in_user_block:
                     out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
-                    if (is_start or not self.in_user_continuation) and self.pad_lines and self.fill_eol:
+                    if self.pad_lines and self.fill_eol:
                         out.extend(self._bar_line(eol))
-                    in_chunk_user_block = True
+                    self.in_user_block = True
                 else:
                     # Blank lines buffered inside the same user message become colored bar rows.
-                    for _, b_lead, b_eol in pending_blanks:
+                    for _, b_lead, b_eol in self.pending_blanks:
                         if b_lead:
                             out.extend(
                                 self._paint_screen_segment(b_lead) if self.screen_bg_on else b_lead
                             )
                         out.extend(self._bar_line(b_eol))
-                    pending_blanks.clear()
+                    self.pending_blanks.clear()
                     out.extend(self._paint_screen_segment(lead) if self.screen_bg_on else lead)
-                last_eol = eol
+                self.last_user_eol = eol
                 out.extend(self._paint_user_line(content, eol))
-                self.in_user_continuation = False
-            elif in_chunk_user_block and is_blank:
-                pending_blanks.append((line, lead, eol))
+            elif self.in_user_block and is_blank:
+                self.pending_blanks.append((line, lead, eol))
             else:
-                close_user_block()
-                if not is_blank:
-                    self.in_user_continuation = False
-                emit_non_user(line)
-
-        # Always close the user block within the same chunk so a delayed bottom bar
-        # can never land before a subsequent frame's cursor-up redraw.
-        if in_chunk_user_block:
-            self.in_user_continuation = True
-            close_user_block()
+                self._close_user_block(out)
+                self._emit_non_user(out, line)
 
         if tail:
             was_alt = self.in_alt_screen
             self._update_alt_screen(tail)
             if self.in_alt_screen:
+                self._close_user_block(out)
                 if not was_alt and self.screen_bg_on:
                     out.extend(b"\x1b[0m")
                 out.extend(tail)
@@ -640,7 +629,7 @@ class AnsiUserBlockFilter:
                 out.extend(tail)
                 out.extend(self.screen_bg_on)
                 self.in_mid_line = True
-            elif self._has_marker_hint(tail):
+            elif self.in_user_block or self._has_marker_hint(tail):
                 self.partial = tail
             else:
                 hold = max(trailing_incomplete_esc_len(tail), trailing_incomplete_utf8_len(tail))
@@ -678,6 +667,32 @@ def write_all(fd: int, data: bytes) -> None:
             if exc.errno == errno.EINTR:
                 continue
             raise
+
+
+def read_pty_burst(master_fd: int, max_bytes: int = 262144, coalesce_s: float = 0.0015) -> bytes:
+    """Read an initial PTY chunk and coalesce immediately-queued kernel chunks (~1KB on macOS)."""
+    chunks = [os.read(master_fd, 65536)]
+    if not chunks[0]:
+        return b""
+    total = len(chunks[0])
+    while total < max_bytes:
+        try:
+            rlist, _, _ = select.select([master_fd], [], [], coalesce_s)
+        except InterruptedError:
+            continue
+        if not rlist:
+            break
+        try:
+            more = os.read(master_fd, 65536)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not more:
+            break
+        chunks.append(more)
+        total += len(more)
+    return b"".join(chunks)
 
 
 def run_pty(real_agy: str, argv: list[str]) -> int:
@@ -728,7 +743,7 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
 
             if master_fd in rlist:
                 try:
-                    data = os.read(master_fd, 65536)
+                    data = read_pty_burst(master_fd)
                 except OSError as exc:
                     if exc.errno == errno.EIO:
                         break

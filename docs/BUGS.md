@@ -62,6 +62,21 @@
 
 ---
 
+## BUG-006：大段多行粘贴（含空行或超过 1KB）在 macOS PTY 分片处灰底中断
+
+- **环境**：macOS PTY（单次内核读缓冲 ~1024 字节）下粘贴数十行代码 / `py-spy` 多线程堆栈
+- **现象**：
+  - 大段用户输入的前若干行有浅灰底，到了约 1KB 处提前插入底栏，紧接着的后续帧（哪怕中间没有空行）以及顶格行（如 `Thread 181543`）全部失去浅灰背景。
+- **根因**：
+  1. 之前每次 `feed()` 结束都强制闭合用户块，且 chunk 末尾落在下一行前缀（`userFg` 标记未到齐）时会吐出残片并置 `in_mid_line = True`，直接清空跨 chunk 续行状态；
+  2. 多行用户输入中的顶格行（无前导 2 空格）与内部空行跨越 chunk 边界时也被打断。
+- **修复**：
+  - 将 `in_user_block`、`last_user_eol`、`pending_blanks` 提升为 `AnsiUserBlockFilter` 的跨 chunk 流级状态；在用户块内时，`tail` 始终暂存 `self.partial` 绝不触发 `mid_line`，遇到真正的非用户行或 25ms 空闲 `flush()` 再统一闭合唯一的下留白条。
+  - 在 `run_pty()` 中新增 `read_pty_burst()`（1.5ms 微窗口合并连续就绪的 1KB PTY 内核包）。
+  - 在 `tests/test_filter.py` 补充了 60+ 行多线程 `py-spy` 堆栈在 `13/64/257/1024` 字节切分下保持完整单一灰底块的回归测试。
+
+---
+
 ## BUG-003：Herdr 侧边栏无法识别 `agyc` 进程导致状态栏不显示 `agy`
 
 - **环境**：Herdr 0.9.5 + `alias agy="agyc"` + `herdr integration install antigravity-cli`

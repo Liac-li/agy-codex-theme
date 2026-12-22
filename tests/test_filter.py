@@ -47,6 +47,8 @@ class TestAgyCodexTheme(unittest.TestCase):
         )
         chunk = b"\x1b[2K\r\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n"
         out = f.feed(chunk)
+        self.assertTrue(f.needs_timeout())
+        self.assertEqual(f.flush(), b"")
         lines = out.split(b"\r\n")
         self.assertEqual(len(lines), 2)  # 1 line + trailing empty after \r\n
         self.assertIn(b"> hello", lines[0])
@@ -54,12 +56,15 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertTrue(lines[0].endswith(b"\x1b[K\x1b[0m"))
         self.assertFalse(f.needs_timeout())
 
-    def test_single_line_user_message_padded_by_default_and_closed_in_same_chunk(self):
+    def test_single_line_user_message_padded_by_default_and_closed_on_flush(self):
         f = self.mod.AnsiUserBlockFilter(
             marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54)
         )
         chunk = b"\x1b[2K\r\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n"
-        lines = f.feed(chunk).split(b"\r\n")
+        out = f.feed(chunk)
+        self.assertTrue(f.needs_timeout())
+        out += f.flush()
+        lines = out.split(b"\r\n")
         self.assertEqual(lines[0], b"\x1b[2K\r" + self.bar)
         self.assertIn(b"> hello", lines[1])
         self.assertTrue(lines[1].endswith(b"\x1b[K\x1b[0m"))
@@ -87,6 +92,7 @@ class TestAgyCodexTheme(unittest.TestCase):
             marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
         )
         f.feed(b"\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n")
+        self.assertEqual(f.flush(), self.bar + b"\r\n")
         next_chunk = (
             b"\x1b[4A\x1b[2K\r  Hello! How can I help you today?\r\n"
             + self.div
@@ -144,24 +150,47 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertEqual(lines[8], b"")
         self.assertEqual(lines[9], b"  agent reply")
 
-    def test_multiline_user_message_split_across_chunks_continues_indented_lines(self):
-        f = self.mod.AnsiUserBlockFilter(
-            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
-        )
-        c1 = (
-            b"\x1b[1;38;2;243;246;251m> first line\x1b[0m\r\n"
-            b"\x1b[38;2;243;246;251m  second line\x1b[0m\r\n"
-        )
-        c2 = (
-            b"\x1b[38;2;243;246;251m  third line\x1b[0m\r\n"
-            b"  normal reply\r\n"
-        )
-        out1 = f.feed(c1)
-        out2 = f.feed(c2)
-        self.assertIn(self.bg, out1)
-        self.assertIn(b"third line", out2)
-        self.assertIn(self.bg, out2)
-        self.assertTrue(out2.endswith(b"  normal reply\r\n"))
+    def test_large_multiline_user_message_split_across_1kb_pty_chunks_stays_single_block(self):
+        # Simulates a multi-thread py-spy stack trace split across macOS ~1KB PTY reads,
+        # including flush-left lines (`Thread ...`), internal blank lines, and mid-line cuts.
+        raw_lines = [b"\x1b[1;38;2;243;246;251m> py-spy dump output:\x1b[0m\r\n"]
+        for tid in range(4):
+            raw_lines.append(b"\x1b[0m\r\n")
+            raw_lines.append(
+                f'\x1b[1;38;2;243;246;251mThread {181540 + tid} (idle): "Worker{tid}"\x1b[0m\r\n'.encode()
+            )
+            for frame in range(15):
+                raw_lines.append(
+                    f"\x1b[1;38;2;243;246;251m    0x1aa{tid}{frame:02x} (python3.12)\x1b[0m\r\n".encode()
+                )
+        raw_lines.append(b"\r\n")
+        raw_lines.append(b"\x1b[38;2;143;157;184m\xe2\x97\x8b Thought for 2s\x1b[0m\r\n")
+        payload = b"".join(raw_lines)
+
+        for chunk_size in (13, 64, 257, 1024):
+            f = self.mod.AnsiUserBlockFilter(
+                marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
+            )
+            out = bytearray()
+            for i in range(0, len(payload), chunk_size):
+                out.extend(f.feed(payload[i : i + chunk_size]))
+            out.extend(f.flush())
+
+            out_lines = bytes(out).split(b"\r\n")
+            # Top bar at index 0, all 4 Thread headers + all 60 frames painted with self.bg
+            self.assertEqual(out_lines[0], self.bar, f"chunk_size={chunk_size}")
+            thread_lines = [ln for ln in out_lines if b"Thread 18154" in ln]
+            frame_lines = [ln for ln in out_lines if b"(python3.12)" in ln]
+            self.assertEqual(len(thread_lines), 4, f"chunk_size={chunk_size}")
+            self.assertEqual(len(frame_lines), 60, f"chunk_size={chunk_size}")
+            for ln in thread_lines + frame_lines:
+                self.assertIn(self.bg, ln, f"missing bg on {ln!r} (chunk_size={chunk_size})")
+            # Exactly 1 top bar + 4 internal blank bars + 1 bottom bar = 6 gray bars total
+            self.assertEqual(out_lines.count(self.bar), 6, f"chunk_size={chunk_size}")
+            # Trailing blank line before Thought is NOT colored
+            self.assertEqual(out_lines[-3], b"", f"chunk_size={chunk_size}")
+            self.assertIn(b"Thought for 2s", out_lines[-2])
+            self.assertNotIn(self.bg, out_lines[-2])
 
     def test_alt_screen_passthrough(self):
         f = self.mod.AnsiUserBlockFilter(
