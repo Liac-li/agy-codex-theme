@@ -6,22 +6,29 @@ Styles ONLY committed user-message lines rendered in the unique `userFg`
 marker color from `ghostty-codex.json` (#f3f6fb by default):
   - Extends a soft light-gray background (#262b36 by default) to the end of
     each user-message line (`AGY_USER_BG_EOL=1`, default).
-  - Adds 1 light-gray blank bar line above and below each user-message block
-    (`AGY_USER_BG_PAD=1`, default), closing immediately within the same write
-    chunk so subsequent TUI cursor-up redraws are never shifted.
-  - Never touches the bottom input box, dividers, agent replies, or alt-screen
-    overlays.
+  - Optionally adds 1 light-gray blank bar line above and below each user-message
+    block (`AGY_USER_BG_PAD=1`; disabled by default `"0"` to avoid shifting `agy`'s
+    inline TUI cursor-up row count).
+  - Requires user-message blocks to start with `> ` and skips cursor-positioned
+    differential redraws, so it never touches the bottom input box, dividers,
+    dynamic spinner rows, agent replies, or alt-screen overlays.
 
 Environment variables:
   AGY_REAL_BIN         Path to the real `agy` binary (auto-detected by default)
   AGY_USER_MARKER_FG   Hex (#f3f6fb) or R,G,B matching theme `userFg`
   AGY_USER_BG          Hex (#262b36) or R,G,B for user message background
   AGY_USER_BG_EOL      "1" (default) full-width to EOL; "0" text-only background
-  AGY_USER_BG_PAD      "1" (default) add top & bottom colored blank bar; "0" off
+  AGY_USER_BG_PAD      "0" (default) no extra lines; "1" add top & bottom blank bar
+  AGY_SCREEN_BG        Hex (#161922) or R,G,B for normal-line solid bg (auto-loaded
+                       from theme `colors.bg` when running inside Herdr)
+  AGY_HERDR_FILL_BG    "1" (default) auto-fill normal lines with theme bg inside
+                       Herdr (`HERDR_ENV=1`) to prevent `panel_bg="reset"` ghosting;
+                       "0" disable auto-fill
 """
 
 import errno
 import fcntl
+import json
 import os
 import pty
 import re
@@ -67,6 +74,7 @@ CSI_RE = re.compile(rb"\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])")
 ALT_ENTER_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)h")
 ALT_LEAVE_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)l")
 LEADING_NON_SGR_RE = re.compile(rb"^(?:\r|\x1b\[[0-9:;<=>?]*[ -/]*[@-ln-~])+")
+CURSOR_POS_RE = re.compile(rb"\x1b\[[0-9;]*[HfGCd]")
 
 
 def parse_rgb(value: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -87,6 +95,42 @@ def parse_rgb(value: str, default: tuple[int, int, int]) -> tuple[int, int, int]
         except ValueError:
             return default
     return default
+
+
+def load_theme_bg() -> tuple[int, int, int] | None:
+    """Read `colors.bg` from the companion `ghostty-codex.json` theme if available."""
+    self_real = os.path.realpath(__file__)
+    repo_root = os.path.dirname(os.path.dirname(self_real))
+    candidates = [
+        os.path.join(repo_root, "themes", "ghostty-codex.json"),
+        os.path.expanduser("~/.gemini/antigravity-cli/themes/ghostty-codex.json"),
+    ]
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            bg_val = data.get("colors", {}).get("bg", "")
+            if isinstance(bg_val, str) and bg_val.strip():
+                parsed = parse_rgb(bg_val, (-1, -1, -1))
+                if parsed[0] >= 0:
+                    return parsed
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def resolve_screen_bg() -> tuple[int, int, int] | None:
+    """Resolve optional solid background RGB for normal lines inside multiplexers."""
+    explicit = os.environ.get("AGY_SCREEN_BG", "").strip()
+    if explicit:
+        if explicit.lower() in ("0", "off", "none", "reset", "false"):
+            return None
+        parsed = parse_rgb(explicit, (-1, -1, -1))
+        return parsed if parsed[0] >= 0 else None
+
+    if os.environ.get("HERDR_ENV") == "1" and os.environ.get("AGY_HERDR_FILL_BG", "1") != "0":
+        return load_theme_bg() or (22, 25, 34)
+    return None
 
 
 def find_real_agy() -> str:
@@ -126,8 +170,8 @@ def should_passthrough(argv: list[str]) -> bool:
     return False
 
 
-def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[bool, bool, bool, bool]:
-    """Return (sets_marker_fg, sets_other_fg, resets_all, resets_bg)."""
+def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[bool, bool, bool, bool, bool]:
+    """Return (sets_marker_fg, sets_other_fg, resets_all, resets_bg, ends_with_explicit_bg)."""
     raw = params_bytes.decode("ascii", errors="ignore")
     tokens = ["0"] if raw == "" else raw.split(";")
     r_m, g_m, b_m = marker_rgb
@@ -136,6 +180,7 @@ def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[
     sets_other_fg = False
     resets_all = False
     resets_bg = False
+    ends_with_explicit_bg = False
 
     i = 0
     while i < len(tokens):
@@ -145,6 +190,7 @@ def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[
             sets_marker_fg = False
             sets_other_fg = False
             resets_bg = True
+            ends_with_explicit_bg = False
             i += 1
             continue
 
@@ -168,6 +214,9 @@ def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[
                 else:
                     sets_other_fg = True
                     sets_marker_fg = False
+            elif sub[0] == "48":
+                ends_with_explicit_bg = True
+                resets_bg = False
             i += 1
             continue
 
@@ -195,9 +244,13 @@ def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[
         if tok == "48" and i + 1 < len(tokens):
             mode = tokens[i + 1]
             if mode == "2" and i + 4 < len(tokens):
+                ends_with_explicit_bg = True
+                resets_bg = False
                 i += 5
                 continue
             if mode == "5" and i + 2 < len(tokens):
+                ends_with_explicit_bg = True
+                resets_bg = False
                 i += 3
                 continue
 
@@ -210,12 +263,16 @@ def analyze_sgr(params_bytes: bytes, marker_rgb: tuple[int, int, int]) -> tuple[
         if (30 <= num <= 37) or (90 <= num <= 97) or num == 39:
             sets_other_fg = True
             sets_marker_fg = False
+        elif (40 <= num <= 47) or (100 <= num <= 107):
+            ends_with_explicit_bg = True
+            resets_bg = False
         elif num == 49:
             resets_bg = True
+            ends_with_explicit_bg = False
 
         i += 1
 
-    return sets_marker_fg, sets_other_fg, resets_all, resets_bg
+    return sets_marker_fg, sets_other_fg, resets_all, resets_bg, ends_with_explicit_bg
 
 
 class AnsiUserBlockFilter:
@@ -226,10 +283,16 @@ class AnsiUserBlockFilter:
         marker_rgb: tuple[int, int, int],
         bg_rgb: tuple[int, int, int],
         fill_eol: bool = True,
-        pad_lines: bool = True,
+        pad_lines: bool = False,
+        screen_bg_rgb: tuple[int, int, int] | None = None,
     ) -> None:
         self.marker_rgb = marker_rgb
         self.bg_on = f"\x1b[48;2;{bg_rgb[0]};{bg_rgb[1]};{bg_rgb[2]}m".encode("ascii")
+        self.screen_bg_on = (
+            f"\x1b[48;2;{screen_bg_rgb[0]};{screen_bg_rgb[1]};{screen_bg_rgb[2]}m".encode("ascii")
+            if screen_bg_rgb is not None
+            else b""
+        )
         self.fill_eol = fill_eol
         self.pad_lines = pad_lines
         self.in_alt_screen = False
@@ -248,19 +311,21 @@ class AnsiUserBlockFilter:
     def _bar_line(self, eol: bytes) -> bytes:
         return self.bg_on + b"\x1b[K\x1b[0m" + eol
 
-    def _is_user_message_line(self, body: bytes) -> bool:
+    def _extract_user_message_text(self, body: bytes) -> bytes | None:
         if not self._has_marker_hint(body):
-            return False
+            return None
 
         cur_marker = False
         has_marker_text = False
         has_other_text = False
+        text_parts: list[bytes] = []
         pos = 0
 
         for m in CSI_RE.finditer(body):
             start, end = m.span()
             if start > pos:
                 text = body[pos:start]
+                text_parts.append(text)
                 if text.strip():
                     if cur_marker:
                         has_marker_text = True
@@ -268,7 +333,7 @@ class AnsiUserBlockFilter:
                         has_other_text = True
             params, inter, final = m.group(1), m.group(2), m.group(3)
             if final == b"m" and not inter and b"?" not in params and b">" not in params:
-                sets_m, sets_o, resets_all, _ = analyze_sgr(params, self.marker_rgb)
+                sets_m, sets_o, resets_all, _, _ = analyze_sgr(params, self.marker_rgb)
                 if sets_m:
                     cur_marker = True
                 elif resets_all or sets_o:
@@ -277,13 +342,24 @@ class AnsiUserBlockFilter:
 
         if pos < len(body):
             text = body[pos:]
+            text_parts.append(text)
             if text.strip():
                 if cur_marker:
                     has_marker_text = True
                 else:
                     has_other_text = True
 
-        return has_marker_text and not has_other_text
+        if not (has_marker_text and not has_other_text):
+            return None
+        return b"".join(text_parts)
+
+    def _is_user_message_line(self, body: bytes) -> bool:
+        return self._extract_user_message_text(body) is not None
+
+    @staticmethod
+    def _is_user_block_start(plain_text: bytes) -> bool:
+        stripped = plain_text.lstrip()
+        return stripped.startswith((b"> ", b">\t", b">\xc2\xa0")) or stripped == b">"
 
     def _paint_user_line(self, content: bytes, eol: bytes) -> bytes:
         out = bytearray()
@@ -298,12 +374,12 @@ class AnsiUserBlockFilter:
 
             params, inter, final = m.group(1), m.group(2), m.group(3)
             if final == b"m" and not inter and b"?" not in params and b">" not in params:
-                sets_m, _, resets_all, resets_bg = analyze_sgr(params, self.marker_rgb)
+                sets_m, _, resets_all, resets_bg, sets_bg = analyze_sgr(params, self.marker_rgb)
                 out.extend(m.group(0))
                 if self.fill_eol:
-                    if resets_all or resets_bg or sets_m:
+                    if resets_all or resets_bg or sets_bg or sets_m:
                         out.extend(self.bg_on)
-                elif sets_m:
+                elif sets_m or sets_bg:
                     out.extend(self.bg_on)
             elif final == b"K" and self.fill_eol:
                 out.extend(self.bg_on)
@@ -321,6 +397,55 @@ class AnsiUserBlockFilter:
         else:
             out.extend(b"\x1b[0m")
 
+        out.extend(eol)
+        return bytes(out)
+
+    def _paint_screen_segment(self, segment: bytes, prime_bg: bool = False) -> bytes:
+        if not self.screen_bg_on:
+            return segment
+
+        out = bytearray()
+        if prime_bg:
+            out.extend(self.screen_bg_on)
+
+        pos = 0
+        for m in CSI_RE.finditer(segment):
+            start, end = m.span()
+            if start > pos:
+                out.extend(segment[pos:start])
+
+            params, inter, final = m.group(1), m.group(2), m.group(3)
+            if final == b"m" and not inter and b"?" not in params and b">" not in params:
+                _, _, resets_all, resets_bg, sets_bg = analyze_sgr(params, self.marker_rgb)
+                out.extend(m.group(0))
+                if (resets_all or resets_bg) and not sets_bg:
+                    out.extend(self.screen_bg_on)
+            elif final in (b"K", b"J") and not inter and b"?" not in params:
+                out.extend(self.screen_bg_on)
+                out.extend(m.group(0))
+            else:
+                out.extend(m.group(0))
+            pos = end
+
+        if pos < len(segment):
+            out.extend(segment[pos:])
+
+        return bytes(out)
+
+    def _paint_screen_line(self, lead: bytes, content: bytes, eol: bytes, has_cursor_pos: bool) -> bytes:
+        if not self.screen_bg_on:
+            return lead + content + eol
+
+        out = bytearray()
+        if lead:
+            out.extend(self._paint_screen_segment(lead, prime_bg=False))
+        if content:
+            out.extend(self._paint_screen_segment(content, prime_bg=not has_cursor_pos))
+        if not has_cursor_pos:
+            out.extend(self.screen_bg_on)
+            out.extend(b"\x1b[K\x1b[0m")
+        else:
+            out.extend(b"\x1b[0m")
         out.extend(eol)
         return bytes(out)
 
@@ -344,6 +469,8 @@ class AnsiUserBlockFilter:
             return b""
         out = self.partial
         self.partial = b""
+        if self.screen_bg_on and not self.in_alt_screen:
+            return self._paint_screen_segment(out, prime_bg=False)
         return out
 
     def feed(self, data: bytes) -> bytes:
@@ -389,7 +516,15 @@ class AnsiUserBlockFilter:
                 lead = b""
                 content = body
 
-            if self._is_user_message_line(content):
+            has_cursor_pos = bool(CURSOR_POS_RE.search(lead))
+            user_text = None
+            if not has_cursor_pos:
+                user_text = self._extract_user_message_text(content)
+
+            is_user_line = user_text is not None and (
+                in_chunk_user_block or self._is_user_block_start(user_text)
+            )
+            if is_user_line:
                 out.extend(lead)
                 if not in_chunk_user_block:
                     if self.pad_lines and self.fill_eol:
@@ -402,7 +537,10 @@ class AnsiUserBlockFilter:
                     if self.pad_lines and self.fill_eol:
                         out.extend(self._bar_line(last_eol))
                     in_chunk_user_block = False
-                out.extend(line)
+                if self.screen_bg_on:
+                    out.extend(self._paint_screen_line(lead, content, eol, has_cursor_pos))
+                else:
+                    out.extend(line)
 
         # Always close the user block within the same chunk so a delayed bottom bar
         # can never land before a subsequent frame's cursor-up redraw.
@@ -427,6 +565,8 @@ class AnsiUserBlockFilter:
                 )
                 if incomplete_esc or self._has_marker_hint(tail):
                     self.partial = tail
+                elif self.screen_bg_on:
+                    out.extend(self._paint_screen_segment(tail, prime_bg=False))
                 else:
                     out.extend(tail)
 
@@ -457,7 +597,8 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
     marker_rgb = parse_rgb(os.environ.get("AGY_USER_MARKER_FG", ""), (243, 246, 251))
     bg_rgb = parse_rgb(os.environ.get("AGY_USER_BG", ""), (38, 43, 54))
     fill_eol = os.environ.get("AGY_USER_BG_EOL", "1") != "0"
-    pad_lines = os.environ.get("AGY_USER_BG_PAD", "1") != "0"
+    pad_lines = os.environ.get("AGY_USER_BG_PAD", "0") == "1"
+    screen_bg_rgb = resolve_screen_bg()
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
@@ -478,6 +619,7 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
         bg_rgb=bg_rgb,
         fill_eol=fill_eol,
         pad_lines=pad_lines,
+        screen_bg_rgb=screen_bg_rgb,
     )
 
     try:
@@ -525,6 +667,11 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
                 write_all(stdout_fd, flushed)
             except OSError:
                 pass
+        if screen_bg_rgb is not None:
+            try:
+                write_all(stdout_fd, b"\x1b[0m")
+            except OSError:
+                pass
         try:
             os.close(master_fd)
         except OSError:
@@ -538,10 +685,33 @@ def run_pty(real_agy: str, argv: list[str]) -> int:
     return 0
 
 
+def ensure_agent_process_identity() -> None:
+    """Re-exec with argv0='agy' and script basename 'agy' so multiplexers like Herdr
+    recognize the foreground wrapper process as `agy`."""
+    marker_env = "_AGY_CODEX_REEXEC"
+    if os.environ.pop(marker_env, None) == "1":
+        return
+
+    self_real = os.path.realpath(__file__)
+    agy_alias = os.path.join(os.path.dirname(self_real), "agy")
+    if os.path.exists(agy_alias) and os.path.realpath(agy_alias) == self_real:
+        script_path = agy_alias
+    else:
+        script_path = self_real
+
+    env = os.environ.copy()
+    env[marker_env] = "1"
+    try:
+        os.execve(sys.executable, ["agy", script_path, *sys.argv[1:]], env)
+    except OSError:
+        pass
+
+
 def main() -> None:
     real_agy = find_real_agy()
     if should_passthrough(sys.argv):
         os.execv(real_agy, [real_agy, *sys.argv[1:]])
+    ensure_agent_process_identity()
     sys.exit(run_pty(real_agy, sys.argv))
 
 

@@ -41,6 +41,19 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertEqual(theme["colors"]["userFg"], "#f3f6fb")
         self.assertEqual(theme["colors"]["border"], "#4c566e")
 
+    def test_single_line_user_message_default_no_extra_pad_lines(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54)
+        )
+        chunk = b"\x1b[2K\r\x1b[1;38;2;243;246;251m> hello\x1b[0m\r\n"
+        out = f.feed(chunk)
+        lines = out.split(b"\r\n")
+        self.assertEqual(len(lines), 2)  # 1 line + trailing empty after \r\n
+        self.assertIn(b"> hello", lines[0])
+        self.assertIn(self.bg, lines[0])
+        self.assertTrue(lines[0].endswith(b"\x1b[K\x1b[0m"))
+        self.assertFalse(f.needs_timeout())
+
     def test_single_line_user_message_padded_and_closed_in_same_chunk(self):
         f = self.mod.AnsiUserBlockFilter(
             marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=True
@@ -52,6 +65,22 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertTrue(lines[1].endswith(b"\x1b[K\x1b[0m"))
         self.assertEqual(lines[2], self.bar)
         self.assertFalse(f.needs_timeout())
+
+    def test_dynamic_non_prompt_and_cursor_positioned_userfg_lines_untouched(self):
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251), bg_rgb=(38, 43, 54), fill_eol=True, pad_lines=False
+        )
+        # Dynamic status / attachment echo without leading `> `
+        dynamic_line = b"\x1b[38;2;243;246;251m[tokenizer.json]  hello\x1b[0m\r\n"
+        self.assertEqual(f.feed(dynamic_line), dynamic_line)
+
+        # Partial differential redraw using cursor column positioning (CHA / CUF / CUP)
+        cha_line = b"\x1b[3G\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
+        cuf_line = b"\x1b[2C\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
+        cup_line = b"\x1b[5;1H\x1b[1;38;2;243;246;251m> partial\x1b[0m\r\n"
+        self.assertEqual(f.feed(cha_line), cha_line)
+        self.assertEqual(f.feed(cuf_line), cuf_line)
+        self.assertEqual(f.feed(cup_line), cup_line)
 
     def test_subsequent_cursor_up_redraw_and_composer_untouched(self):
         f = self.mod.AnsiUserBlockFilter(
@@ -96,6 +125,102 @@ class TestAgyCodexTheme(unittest.TestCase):
         self.assertTrue(self.mod.should_passthrough(["agyc", "update"]))
         self.assertTrue(self.mod.should_passthrough(["agyc", "--version"]))
         self.assertTrue(self.mod.should_passthrough(["agyc", "-p", "hi"]))
+
+    def test_screen_bg_fills_normal_and_blank_lines_while_preserving_inline_code_bg(self):
+        screen_bg = b"\x1b[48;2;22;25;34m"
+        f = self.mod.AnsiUserBlockFilter(
+            marker_rgb=(243, 246, 251),
+            bg_rgb=(38, 43, 54),
+            fill_eol=True,
+            pad_lines=False,
+            screen_bg_rgb=(22, 25, 34),
+        )
+        # Normal line with inline code pill (`48;5;236`) and combined SGR reset+bg (`0;48;5;236`)
+        line = (
+            b"\x1b[0m\x1b[38;2;237;242;247mtext "
+            b"\x1b[0;38;2;108;182;255;48;5;236mcode\x1b[0m end\r\n"
+        )
+        out = f.feed(line)
+        self.assertTrue(out.startswith(screen_bg))
+        # Combined SGR ending with 48;5;236 must NOT be overwritten by screen_bg before `code`
+        self.assertIn(b"\x1b[0;38;2;108;182;255;48;5;236mcode", out)
+        # Reset after `code` restores screen_bg
+        self.assertIn(b"code\x1b[0m" + screen_bg + b" end", out)
+        self.assertTrue(out.endswith(screen_bg + b"\x1b[K\x1b[0m\r\n"))
+
+        # Blank line gets painted to EOL with screen_bg
+        self.assertEqual(f.feed(b"\r\n"), screen_bg + b"\x1b[K\x1b[0m\r\n")
+
+        # User message line still gets AGY_USER_BG, not screen_bg
+        user_line = b"\x1b[1;38;2;243;246;251m\x1b[48;2;22;25;34m> hello\x1b[0m\r\n"
+        user_out = f.feed(user_line)
+        self.assertIn(self.bg + b"> hello", user_out)
+        self.assertTrue(user_out.endswith(self.bg + b"\x1b[K\x1b[0m\r\n"))
+
+        # Cursor-positioned partial redraw does NOT append \x1b[K (would erase text to the right)
+        partial = b"\x1b[5;10H\x1b[38;2;237;242;247m8s\x1b[0m\r\n"
+        partial_out = f.feed(partial)
+        self.assertNotIn(b"\x1b[K", partial_out)
+        self.assertTrue(partial_out.endswith(b"\x1b[0m\r\n"))
+
+        # Alt-screen remains untouched
+        alt = b"\x1b[?1049h\x1b[0mmodal\r\n\x1b[?1049l"
+        self.assertEqual(f.feed(alt), alt)
+
+    def test_resolve_screen_bg_herdr_auto_and_override(self):
+        orig_env = {
+            k: self.mod.os.environ.get(k)
+            for k in ("HERDR_ENV", "AGY_SCREEN_BG", "AGY_HERDR_FILL_BG")
+        }
+        try:
+            for k in orig_env:
+                self.mod.os.environ.pop(k, None)
+            self.assertIsNone(self.mod.resolve_screen_bg())
+
+            self.mod.os.environ["HERDR_ENV"] = "1"
+            self.assertEqual(self.mod.resolve_screen_bg(), (22, 25, 34))
+
+            self.mod.os.environ["AGY_HERDR_FILL_BG"] = "0"
+            self.assertIsNone(self.mod.resolve_screen_bg())
+
+            self.mod.os.environ["AGY_SCREEN_BG"] = "#1a1b26"
+            self.assertEqual(self.mod.resolve_screen_bg(), (26, 27, 38))
+
+            self.mod.os.environ["AGY_SCREEN_BG"] = "off"
+            self.assertIsNone(self.mod.resolve_screen_bg())
+        finally:
+            for k, v in orig_env.items():
+                if v is None:
+                    self.mod.os.environ.pop(k, None)
+                else:
+                    self.mod.os.environ[k] = v
+
+    def test_ensure_agent_process_identity_reexec_args(self):
+        calls = []
+        orig_execve = self.mod.os.execve
+        orig_argv = list(self.mod.sys.argv)
+        orig_marker = self.mod.os.environ.pop("_AGY_CODEX_REEXEC", None)
+        try:
+            self.mod.sys.argv = ["/Users/test/.local/bin/agyc", "--conversation", "abc"]
+            self.mod.os.execve = lambda exe, argv, env: calls.append((exe, argv, env))
+            self.mod.ensure_agent_process_identity()
+            self.assertEqual(len(calls), 1)
+            _exe, argv, env = calls[0]
+            self.assertEqual(argv[0], "agy")
+            self.assertEqual(os.path.basename(argv[1]), "agy")
+            self.assertEqual(argv[2:], ["--conversation", "abc"])
+            self.assertEqual(env.get("_AGY_CODEX_REEXEC"), "1")
+
+            # Second pass after re-exec pops marker and does not loop
+            self.mod.os.environ["_AGY_CODEX_REEXEC"] = "1"
+            self.mod.ensure_agent_process_identity()
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("_AGY_CODEX_REEXEC", self.mod.os.environ)
+        finally:
+            self.mod.os.execve = orig_execve
+            self.mod.sys.argv = orig_argv
+            if orig_marker is not None:
+                self.mod.os.environ["_AGY_CODEX_REEXEC"] = orig_marker
 
 
 if __name__ == "__main__":

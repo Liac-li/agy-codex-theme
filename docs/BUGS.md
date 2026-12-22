@@ -1,0 +1,51 @@
+# Bug 记录与排查笔记（Ghostty / Herdr / agy-codex）
+
+本文记录在 **macOS + Ghostty + Herdr + Antigravity CLI (`agy`)** 组合下遇到的渲染与集成问题、根因分析以及对应的修复/规避方案。
+
+---
+
+## BUG-001：Herdr + Ghostty 下切窗口 / 滚动后出现大面积叠字与尾部灰底残留
+
+- **环境**：macOS + Ghostty 1.4.0 + Herdr 0.9.5 + `agyc`
+- **现象**：
+  - 切换窗口或 pane 刷新后，屏幕上半区出现新旧两帧叠字（例如 `原因` + `态栏识别不到的原因...`、`生效方式` + `我也可以顺手...`、行首多出 `─` / `CL` / `>`）；
+  - 非用户消息行（例如 `● Edited 1 file (test_filter.py)`）文字右侧空白区域残留一整条 `#262b36` 浅灰底色；
+  - 滚动几行或强制全屏重绘后立刻恢复正常。
+- **定位与根因**：
+  - 通过 `herdr pane read <pane_id> --source recent --format ansi` 检查 Herdr 内部虚拟终端缓冲，确认上述行在 Herdr 内部状态里是干净的（没有叠字、也没有残留 `#262b36` 背景）。
+  - 根因在 `~/.config/herdr/config.toml` 配置了 `panel_bg = "reset"`（透明底色）：当空白单元格为 `(' ', bg = Reset)` 时，恰好等同于差分渲染引擎的默认空单元格；在切窗口 / `redraw_on_focus_gained` / 局部重绘周期中，Herdr 的外层差分渲染会跳过这些 `bg = Reset` 的空白格，导致空白格“透明”，把上一帧留在 Ghostty 表面上的旧文字和旧 `#262b36` 背景透了出来。
+- **解决方案**：
+  1. **内置 `agy` 侧自愈（推荐，无需修改用户 Herdr 配置）**：
+     - `bin/agy-codex` 在检测到 `HERDR_ENV=1` 时默认自动开启普通行实底色填充（`AGY_HERDR_FILL_BG=1`，读取 `themes/ghostty-codex.json` 的 `colors.bg`，或用 `AGY_SCREEN_BG` 覆盖），在保留行内代码背景（如 `48;5;236`）、跳过局部光标定位帧与 alt-screen 的前提下，将 `agy` 内部普通行与空白格显式填充为终端底色而非 `Reset`，使 Herdr 差分引擎每次都完整覆盖旧格。
+     - 安装时可通过 `./install.sh --set-theme --bg auto`（或由负责安装的 `agy` 读取用户终端配置并传入 `--bg "#RRGGBB"`）自动对齐终端底色。
+  2. **可选的 Herdr 全局配置规避（若非 `agy` 的其他 shell pane 也有叠字）**：
+     - 在 `~/.config/herdr/config.toml` 的 `[theme.custom]` 中，将 `panel_bg` / `sidebar_bg` 从 `"reset"` 改为与 Ghostty 一致的实底色（例如 `#161922`），并运行 `herdr server reload-config` 热重载生效。
+
+---
+
+## BUG-002：`AGY_USER_BG_PAD=1` 额外插行 + 宽松 `userFg` 匹配导致 `agy` 内联 TUI 错位与误伤动态行
+
+- **环境**：`bin/agy-codex` 初始版本（默认 `AGY_USER_BG_PAD=1`）
+- **现象**：
+  - 发送带 `@文件` 引用的消息（如 `> @~/Downloads/tokenizer.json ...`）时，上方横线被截断成半截、动态加载行 `⡇ [tokenizer.json] ...` 被刷上灰底且未擦除、下一行横线右侧残留半截灰底，底部光标偏移停在 `esc` 的 `c` 上。
+- **根因**：
+  1. `agy` 是内联（inline）差分 TUI，内部精确维护动态区行数 `H`，刷新时用相对光标上移（`\x1b[HA`）覆盖旧内容。`AGY_USER_BG_PAD=1` 将 1 行用户消息扩成 3 行（多注入 2 个 `\r\n`），导致 `agy` 后续 `\x1b[HA` 偏移 2 行。
+  2. `_is_user_message_line()` 仅检测整行文本是否为 `userFg`（`#f3f6fb`），未要求消息块以 `> ` 开头，也未跳过带列定位（`CHA`/`CUF`/`CUP`）的局部差分重绘，导致 `agy` 动态状态行（如 `[tokenizer.json] ...`）被误判为用户消息并额外刷底/插行。
+- **修复**：
+  - `AGY_USER_BG_PAD` 默认改为 `0`（严格保持 1 行进、1 行出，不破坏 `agy` 行号计数；仍可通过 `AGY_USER_BG_PAD=1` 手动开启）。
+  - 在 `bin/agy-codex` 中收紧匹配：用户消息块必须由 `> ` 开头（只允许紧随其后的连续多行作为同一块续行），且跳过前导含光标定位序列（`H` / `f` / `G` / `C` / `d`）的局部差分更新。
+  - 在 `tests/test_filter.py` 补充了默认不插行、忽略非 `> ` 动态行及忽略光标列定位帧的单元测试。
+
+---
+
+## BUG-003：Herdr 侧边栏无法识别 `agyc` 进程导致状态栏不显示 `agy`
+
+- **环境**：Herdr 0.9.5 + `alias agy="agyc"` + `herdr integration install antigravity-cli`
+- **现象**：
+  - 安装 `antigravity-cli` 集成并设置 `alias agy="agyc"` 后，Herdr 重启能自动恢复 `agyc --conversation <id>`，但左侧 `agents` 状态栏为空，执行 `herdr agent explain <pane_id>` 返回 `agent_not_found`。
+- **根因**：
+  - Herdr 的 `antigravity-cli` hook 仅负责上报 `conversationId`（用于重启恢复），不负责声明活跃 agent；左侧状态栏依赖前台进程检测（`herdr pane process-info`）。
+  - 通过 `agyc` 启动时，Herdr 看到的 pane 前台进程为 `Python /Users/.../.local/bin/agyc ...`（`argv0 = Python`、脚本 basename 为 `agyc`），而 Herdr 只识别 `agy` / `antigravity` / `antigravity-cli`。
+- **修复**：
+  - 在 `bin/agy-codex` 新增 `ensure_agent_process_identity()` 并增加软链 `bin/agy -> agy-codex`：进入交互式 TUI 前原地 `os.execve` 自身，将 `argv[0]` 设为 `agy`、脚本路径设为 `bin/agy`（非 TUI 子命令仍直接直通原版 `agy`）。
+  - 实测 `herdr agent explain <pane_id>` 已正确识别为 `agent: agy` 并加载 `agy.toml` 状态检测规则。
